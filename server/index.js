@@ -157,7 +157,7 @@ function directory() {
   return db.all('SELECT u.id, u.name, u.reports_to, u.active, r.name AS role, r.permissions FROM users u LEFT JOIN roles r ON r.id = u.role_id ORDER BY u.name')
     .map((u) => ({ id: u.id, name: u.name, reports_to: u.reports_to, active: !!u.active, role: u.role, perms: JSON.parse(u.permissions || '[]') }));
 }
-const publicMe = (u) => ({ id: u.id, name: u.name, email: u.email, role: u.role, perms: u.perms, reports_to: u.reports_to, must_change: !!u.must_change });
+const publicMe = (u) => ({ id: u.id, name: u.name, email: u.email, role: u.role, perms: u.perms, reports_to: u.reports_to });
 
 // ---------- auth ----------
 app.post('/api/login', wrap((req, res) => {
@@ -180,14 +180,6 @@ app.post('/api/logout', wrap((req, res) => {
   db.run('DELETE FROM sessions WHERE token = ?', [req.session.token]);
   res.setHeader('Set-Cookie', 'rt_session=; HttpOnly; Path=/; Max-Age=0');
   broadcast();
-  return { ok: true };
-}));
-app.post('/api/me/password', wrap((req) => {
-  const u = db.get('SELECT * FROM users WHERE id = ?', [req.user.id]);
-  if (!db.verifyPassword(String(req.body.current || ''), u.pass)) fail(400, 'Your current password is not right.');
-  if (String(req.body.next || '').length < 8) fail(400, 'Use at least 8 characters.');
-  if (req.body.next === req.body.current) fail(400, 'Choose a new password that is different from the current one.');
-  db.run('UPDATE users SET pass = ?, must_change = 0 WHERE id = ?', [db.hashPassword(req.body.next), u.id]);
   return { ok: true };
 }));
 app.get('/api/me', wrap((req) => ({ ...publicMe(req.user), allPerms: db.PERMS })));
@@ -597,7 +589,7 @@ app.post('/api/users', wrap((req) => {
   need(req.user, 'admin.all');
   const v = userBody(req.body);
   if (String(req.body.password || '').length < 8) fail(400, 'Set a password of at least 8 characters.');
-  const id = db.run('INSERT INTO users(name, email, pass, role_id, reports_to, active, created_at, must_change) VALUES(?,?,?,?,?,?,?,1)',
+  const id = db.run('INSERT INTO users(name, email, pass, role_id, reports_to, active, created_at, must_change) VALUES(?,?,?,?,?,?,?,0)',
     [v.name, v.email, db.hashPassword(req.body.password), v.role_id, v.reports_to, v.active, Date.now()]);
   broadcast(); return { id };
 }));
@@ -608,7 +600,7 @@ app.put('/api/users/:id', wrap((req) => {
   db.run('UPDATE users SET name = ?, email = ?, role_id = ?, reports_to = ?, active = ? WHERE id = ?', [v.name, v.email, v.role_id, v.reports_to, v.active, req.params.id]);
   if (req.body.password) {
     if (String(req.body.password).length < 8) fail(400, 'Use at least 8 characters for the new password.');
-    db.run('UPDATE users SET pass = ?, must_change = ? WHERE id = ?', [db.hashPassword(req.body.password), Number(req.params.id) === req.user.id ? 0 : 1, req.params.id]);
+    db.run('UPDATE users SET pass = ?, must_change = 0 WHERE id = ?', [db.hashPassword(req.body.password), req.params.id]);
   }
   if (!v.active) db.run('DELETE FROM sessions WHERE user_id = ?', [req.params.id]);
   broadcast(); return { ok: true };

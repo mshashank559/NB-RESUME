@@ -116,11 +116,11 @@ function seed() {
   const R = { admin: role('Admin', ['admin.all']) };
   for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) setSetting(k, v);
 
-  // The one account that exists on a fresh install. Admin must change this password at first sign-in.
+  // The one account that exists on a fresh install.
   const adminEmail = (process.env.ADMIN_EMAIL || 'admin@netbounceplacement.com').toLowerCase();
   const adminPass = process.env.ADMIN_PASSWORD || 'Admin@NB2026';
-  const adminId = run('INSERT INTO users(name, email, pass, role_id, reports_to, created_at, must_change) VALUES(?,?,?,?,?,?,1)', [process.env.ADMIN_NAME || 'Admin', adminEmail, hashPassword(adminPass), R.admin, null, now]);
-  console.log(`\n  Admin account created\n  ID:       ${adminEmail}\n  Use ADMIN_PASSWORD from your environment for the first sign-in.\n  (You will be asked to change it at first sign-in.)\n`);
+  const adminId = run('INSERT INTO users(name, email, pass, role_id, reports_to, created_at, must_change) VALUES(?,?,?,?,?,?,0)', [process.env.ADMIN_NAME || 'Admin', adminEmail, hashPassword(adminPass), R.admin, null, now]);
+  console.log(`\n  Admin account created\n  ID:       ${adminEmail}\n  Password: use ADMIN_PASSWORD from your environment.\n`);
 
   if (process.env.SEED_DEMO !== 'true') return;
   Object.assign(R, {

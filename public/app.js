@@ -959,16 +959,11 @@ function connect() {
   sse.onopen = () => { if (!first) refresh().catch(() => {}); first = false; };
   sse.onerror = () => { if (!ME) sse.close(); };
 }
-function showLogin() { modalRoot.innerHTML = ''; renderLogin(root, api, async (me) => { ME = await api('/api/me'); await refresh(); connect(); forceChange(); }); }
-function forceChange() {
-  if (!ME || !ME.must_change) return;
-  const f = modal('Set your own password', 'This is your first sign-in. Choose a new password to continue.', `<label class="field"><span>Current password <span class="req">*</span></span><input class="inp" type="password" name="current" required autocomplete="current-password"></label><label class="field"><span>New password <span class="req">*</span></span><input class="inp" type="password" name="next" minlength="8" required autocomplete="new-password" placeholder="At least 8 characters"></label>`,
-    { locked: true, submitLabel: 'Save password', onSubmit: async (fd) => { await api('/api/me/password', { method: 'POST', body: Object.fromEntries(fd) }); ME.must_change = false; toast('Password saved'); } });
-}
+function showLogin() { modalRoot.innerHTML = ''; renderLogin(root, api, async (me) => { ME = await api('/api/me'); await refresh(); connect(); }); }
 setInterval(() => { if (ME && S) render(); }, 30000);           // countdowns and 'late by' times tick on
 setInterval(() => { if (ME) refresh().catch(() => {}); }, 30000); // safety net if a proxy blocks live updates
 document.addEventListener('visibilitychange', () => { if (!document.hidden && ME) refresh().catch(() => {}); });
 (async () => {
-  try { ME = await api('/api/me'); await refresh(); connect(); forceChange(); }
+  try { ME = await api('/api/me'); await refresh(); connect(); }
   catch { showLogin(); }
 })();
