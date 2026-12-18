@@ -1,5 +1,4 @@
 const path = require('path');
-const fs = require('fs');
 const crypto = require('crypto');
 const zlib = require('zlib');
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
@@ -8,10 +7,6 @@ const multer = require('multer');
 const PDFDocument = require('pdfkit');
 const db = require('./db');
 
-const PORT = Number(process.env.PORT || 3000);
-if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
-  throw new Error('PORT must be a whole number between 1 and 65535.');
-}
 const H = 3600e3;
 const RESUME_DEADLINE_H = 48;
 const app = express();
@@ -19,51 +14,25 @@ app.set('trust proxy', true);
 app.use(express.json({ limit: '1mb' }));
 
 const upload = multer({
-  storage: multer.diskStorage({
-    destination: db.UPLOAD_DIR,
-    filename: (req, file, cb) => cb(null, crypto.randomBytes(12).toString('hex') + path.extname(file.originalname).slice(0, 10)),
-  }),
+  storage: multer.memoryStorage(),
   limits: { fileSize: 20 * 1024 * 1024, files: 12 },
 });
 
-// ---------- live updates (Server-Sent Events) ----------
-const clients = new Set();
-function broadcast() {
-  for (const res of clients) res.write('event: update\ndata: {}\n\n');
-  setImmediate(() => typeof watchDeadlines === 'function' && watchDeadlines());
-}
-const pingTimer = setInterval(() => { for (const res of clients) res.write(': ping\n\n'); }, 25000);
-// Escalations depend on the clock, not on a click. The server wakes up at the exact moment the next
-// deadline (or limit) passes and pushes an update, so every screen flips to "Escalated" straight away.
-let lastEsc = '', escTimer;
-function watchDeadlines() {
-  clearTimeout(escTimer);
-  let wait = 5000;
-  if (db.ready) {
-    const now = Date.now(); const S = db.settings(); const marks = [];
-    const keys = [
-      ...db.all("SELECT id, due_at FROM requests WHERE status = 'accepted' AND due_at IS NOT NULL").map((r) => { const a = r.due_at, b = r.due_at + S.admin_after_h * H; marks.push(a, b); return `r${r.id}:${now > a ? 1 : 0}${now > b ? 1 : 0}`; }),
-      ...db.all('SELECT id, profile_at FROM candidates WHERE profile_at IS NOT NULL AND sr_id IS NULL').map((c) => { const a = c.profile_at + S.sr_assign_h * H; marks.push(a); return `c${c.id}:${now > a ? 1 : 0}`; }),
-    ].join('|');
-    if (keys !== lastEsc) { if (lastEsc) broadcast(); lastEsc = keys; }
-    const next = Math.min(...marks.filter((t) => t > now));
-    if (Number.isFinite(next)) wait = Math.max(50, Math.min(wait, next - now + 50));
-  }
-  escTimer = setTimeout(watchDeadlines, wait);
-}
-watchDeadlines();
-
 // ---------- helpers ----------
+// Unwrap a Supabase PostgREST promise into data (throws on error).
+const q = (promise) => promise.then(({ data, error }) => { if (error) throw error; return data; });
+const parsePerms = (v) => (Array.isArray(v) ? v : JSON.parse(v || '[]'));
+
 class Fail extends Error { constructor(status, msg) { super(msg); this.status = status; } }
 const fail = (status, msg) => { throw new Fail(status, msg); };
-const wrap = (fn) => (req, res) => {
+const wrap = (fn) => async (req, res) => {
   try {
-    const out = fn(req, res);
-    if (out !== undefined) res.json(out);
+    const out = await fn(req, res);
+    if (out !== undefined && !res.headersSent) res.json(out);
   } catch (e) {
     if (e instanceof Fail) return res.status(e.status).json({ error: e.message });
     console.error(e);
-    res.status(500).json({ error: 'Something went wrong on the server.' });
+    if (!res.headersSent) res.status(500).json({ error: 'Something went wrong on the server.' });
   }
 };
 function cookies(req) {
@@ -74,35 +43,50 @@ function cookies(req) {
   }
   return out;
 }
-function userRow(id) {
-  const u = db.get('SELECT u.*, r.name AS role, r.permissions FROM users u LEFT JOIN roles r ON r.id = u.role_id WHERE u.id = ?', [id]);
-  if (u) u.perms = JSON.parse(u.permissions || '[]');
+async function userRow(id) {
+  const u = await q(db.supabase.from('users').select('*, roles(name, permissions)').eq('id', id).maybeSingle());
+  if (u) {
+    u.role = u.roles ? u.roles.name : null;
+    u.perms = u.roles ? parsePerms(u.roles.permissions) : [];
+    delete u.roles;
+  }
   return u;
 }
-function auth(req, res, next) {
-  const token = cookies(req).rt_session;
-  const s = token && db.get('SELECT * FROM sessions WHERE token = ?', [token]);
-  const u = s && userRow(s.user_id);
-  if (!u || !u.active || Date.now() - s.created_at > 7 * 24 * H) return res.status(401).json({ error: 'Please sign in.' });
-  req.user = u; req.session = s;
-  next();
+async function auth(req, res, next) {
+  try {
+    const token = cookies(req).rt_session;
+    const s = token ? await q(db.supabase.from('sessions').select('*').eq('token', token).maybeSingle()) : null;
+    const u = s && await userRow(s.user_id);
+    if (!u || !u.active || Date.now() - s.created_at > 7 * 24 * H) return res.status(401).json({ error: 'Please sign in.' });
+    req.user = u; req.session = s;
+    next();
+  } catch (e) { next(e); }
 }
 const can = (u, p) => u.perms.includes('admin.all') || u.perms.includes(p);
 const need = (u, p) => { if (!can(u, p)) fail(403, 'Your role does not allow this.'); };
-const log = (cand, reqId, actor, action, detail) => db.run('INSERT INTO events(candidate_id, request_id, actor_id, action, detail, at) VALUES(?,?,?,?,?,?)', [cand, reqId, actor, action, detail, Date.now()]);
-const nameOf = (id) => (id ? (db.get('SELECT name FROM users WHERE id = ?', [id]) || {}).name || 'Removed user' : null);
-function saveFile(f, candId, reqId, kind, label, version, by, docKey = null) {
-  return db.run('INSERT INTO files(candidate_id, request_id, kind, label, name, stored, size, version, by, at, doc_key) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-    [candId, reqId, kind, label, f.originalname, f.filename, f.size, version, by, Date.now(), docKey]);
+const log = (cand, reqId, actor, action, detail) =>
+  q(db.supabase.from('events').insert({ candidate_id: cand, request_id: reqId, actor_id: actor, action, detail, at: Date.now() }));
+async function nameOf(id) {
+  if (!id) return null;
+  const u = await q(db.supabase.from('users').select('name').eq('id', id).maybeSingle());
+  return (u && u.name) || 'Removed user';
+}
+async function saveFile(f, candId, reqId, kind, label, version, by, docKey = null) {
+  const stored = await db.uploadFile(f.buffer, f.originalname, f.mimetype);
+  return q(db.supabase.from('files').insert({
+    candidate_id: candId, request_id: reqId, kind, label, name: f.originalname,
+    stored, size: f.size, version, by, at: Date.now(), doc_key: docKey,
+  }));
 }
 const pick = (files, name) => (files || []).find((f) => f.fieldname === name);
 
 // ---------- derived state ----------
 function reqState(r, now) { return r.status === 'accepted' && r.due_at && now > r.due_at ? 'escalated' : r.status; }
-function canSeeRestricted(u, c) {
+async function canSeeRestricted(u, c) {
   if (can(u, 'admin.all') || (c.mm_id && c.mm_id === u.id)) return true;
   if (!can(u, 'candidate.create')) return false;
-  return c.created_by === u.id || !!db.get('SELECT id FROM users WHERE id = ? AND reports_to = ?', [c.created_by, u.id]);
+  const leader = await q(db.supabase.from('users').select('id').eq('id', c.created_by).eq('reports_to', u.id).maybeSingle());
+  return c.created_by === u.id || !!leader;
 }
 function isRestrictedDocument(file, S) {
   if (file.kind !== 'doc') return false;
@@ -110,12 +94,13 @@ function isRestrictedDocument(file, S) {
   const doc = S.documents.find((item) => item.key === file.doc_key);
   return !doc || doc.restricted;
 }
-function buildCandidate(c, S, now, names, roles, u) {
+async function buildCandidate(c, S, now, names, roles, u) {
   const candidate = { ...c };
   delete candidate.checklist;
   const displayName = (id) => id ? names[id] || 'Removed user' : null;
   const hideSalesName = can(u, 'resume.work') && !can(u, 'desk.manage') && !can(u, 'admin.all');
-  const reqs = db.all('SELECT * FROM requests WHERE candidate_id = ? ORDER BY id', [c.id]).map((r) => {
+  const reqRows = await q(db.supabase.from('requests').select('*').eq('candidate_id', c.id).order('id'));
+  const reqs = reqRows.map((r) => {
     const state = reqState(r, now);
     return { ...r, state, raised_by_name: hideSalesName ? 'Hidden' : displayName(r.raised_by), mm_name: displayName(r.mm_id),
       esc_level: state === 'escalated' ? (now > r.due_at + S.admin_after_h * H ? 'admin' : 'manager') : null };
@@ -126,26 +111,32 @@ function buildCandidate(c, S, now, names, roles, u) {
   let profile_status = null;
   if (c.mm_id) profile_status = open && open.type === 'change' ? 'change' : !c.sr_id ? 'needs_sr' : 'with_sr';
   const mkt_escalated = !!(c.profile_at && !c.sr_id && now - c.profile_at > S.sr_assign_h * H);
+  const fileRows = await q(db.supabase.from('files').select('id, request_id, kind, label, name, size, version, at, doc_key')
+    .eq('candidate_id', c.id).order('id'));
+  const restrictedOk = await canSeeRestricted(u, c);
+  const eventRows = await q(db.supabase.from('events').select('id, action, detail, at, actor_id')
+    .eq('candidate_id', c.id).order('at').order('id'));
   return {
     ...candidate, waiting_marketing, marketing_wait_ms: waiting_marketing ? now - cur.done_at : null,
     created_by_name: hideSalesName ? 'Hidden' : displayName(c.created_by), mm_name: displayName(c.mm_id), tl_name: displayName(c.tl_id), sr_name: displayName(c.sr_id),
     requests: reqs, current: cur, open_request: open,
     status: !cur ? 'unassigned' : cur.state,
     profile_status, mkt_escalated,
-    files: db.all('SELECT id, request_id, kind, label, name, size, version, at, doc_key FROM files WHERE candidate_id = ? ORDER BY id', [c.id])
-      .filter((f) => !isRestrictedDocument(f, S) || canSeeRestricted(u, c)),
-    events: db.all('SELECT id, action, detail, at, actor_id FROM events WHERE candidate_id = ? ORDER BY at, id', [c.id]).map((e) => ({
+    files: fileRows.filter((f) => !isRestrictedDocument(f, S) || restrictedOk),
+    events: eventRows.map((e) => ({
       ...e,
       actor_name: hideSalesName && ['Added', 'Change requested'].includes(e.action) ? 'Hidden' : displayName(e.actor_id),
       actor_role: roles[e.actor_id],
     })),
   };
 }
-function visibleCandidates(u) {
-  const all = db.all('SELECT * FROM candidates ORDER BY created_at DESC');
+async function visibleCandidates(u) {
+  const all = await q(db.supabase.from('candidates').select('*').order('created_at', { ascending: false }));
   if (can(u, 'desk.manage')) return all;
-  const team = new Set([u.id, ...db.all('SELECT id FROM users WHERE reports_to = ?', [u.id]).map((x) => x.id)]);
-  const internal = new Set(db.all("SELECT DISTINCT candidate_id AS id FROM requests WHERE team = 'internal'").map((x) => x.id));
+  const reports = await q(db.supabase.from('users').select('id').eq('reports_to', u.id));
+  const team = new Set([u.id, ...reports.map((x) => x.id)]);
+  const internalRows = await q(db.supabase.from('requests').select('candidate_id').eq('team', 'internal'));
+  const internal = new Set(internalRows.map((x) => x.candidate_id));
   return all.filter((c) =>
     (u.perms.includes('candidate.create') && team.has(c.created_by)) ||
     (u.perms.includes('resume.work') && internal.has(c.id)) ||
@@ -153,57 +144,59 @@ function visibleCandidates(u) {
     (u.perms.includes('profile.assign_sr') && c.tl_id === u.id) ||
     (u.perms.includes('profile.own') && c.sr_id === u.id));
 }
-function directory() {
-  return db.all('SELECT u.id, u.name, u.reports_to, u.active, r.name AS role, r.permissions FROM users u LEFT JOIN roles r ON r.id = u.role_id ORDER BY u.name')
-    .map((u) => ({ id: u.id, name: u.name, reports_to: u.reports_to, active: !!u.active, role: u.role, perms: JSON.parse(u.permissions || '[]') }));
+async function directory() {
+  const rows = await q(db.supabase.from('users').select('id, name, reports_to, active, role_id, roles(name, permissions)').order('name'));
+  return rows.map((u) => ({ id: u.id, name: u.name, reports_to: u.reports_to, active: !!u.active, role: u.roles ? u.roles.name : null, perms: u.roles ? parsePerms(u.roles.permissions) : [] }));
 }
 const publicMe = (u) => ({ id: u.id, name: u.name, email: u.email, role: u.role, perms: u.perms, reports_to: u.reports_to });
 
 // ---------- auth ----------
-app.post('/api/login', wrap((req, res) => {
+app.post('/api/login', wrap(async (req, res) => {
   const email = String(req.body.email || '').trim().toLowerCase();
-  const u = db.get('SELECT * FROM users WHERE lower(email) = ?', [email]);
+  const u = await q(db.supabase.from('users').select('*').ilike('email', email).maybeSingle());
   const ok = u && u.active && db.verifyPassword(String(req.body.password || ''), u.pass);
   const agent = String(req.headers['user-agent'] || '').slice(0, 300);
-  const loginId = db.run('INSERT INTO logins(user_id, email, success, reason, ip, agent, at) VALUES(?,?,?,?,?,?,?)',
-    [u ? u.id : null, email, ok ? 1 : 0, ok ? null : !u ? 'Unknown ID' : !u.active ? 'Inactive user' : 'Wrong password', req.ip, agent, Date.now()]);
-  broadcast();
+  const loginRow = await q(db.supabase.from('logins').insert({
+    user_id: u ? u.id : null, email, success: ok ? 1 : 0,
+    reason: ok ? null : !u ? 'Unknown ID' : !u.active ? 'Inactive user' : 'Wrong password',
+    ip: req.ip, agent, at: Date.now(),
+  }).select('id').single());
   if (!ok) fail(401, 'That ID and password do not match.');
   const token = crypto.randomBytes(32).toString('hex');
-  db.run('INSERT INTO sessions(token, user_id, login_id, created_at) VALUES(?,?,?,?)', [token, u.id, loginId, Date.now()]);
+  await q(db.supabase.from('sessions').insert({ token, user_id: u.id, login_id: loginRow.id, created_at: Date.now() }));
   res.setHeader('Set-Cookie', `rt_session=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${7 * 24 * 3600}`);
-  return publicMe(userRow(u.id));
+  return publicMe(await userRow(u.id));
 }));
-app.use('/api', (req, res, next) => (req.path === '/login' ? next() : auth(req, res, next)));
-app.post('/api/logout', wrap((req, res) => {
-  db.run('UPDATE logins SET logout_at = ? WHERE id = ?', [Date.now(), req.session.login_id]);
-  db.run('DELETE FROM sessions WHERE token = ?', [req.session.token]);
+app.use('/api', auth);
+app.post('/api/logout', wrap(async (req, res) => {
+  await q(db.supabase.from('logins').update({ logout_at: Date.now() }).eq('id', req.session.login_id));
+  await q(db.supabase.from('sessions').delete().eq('token', req.session.token));
   res.setHeader('Set-Cookie', 'rt_session=; HttpOnly; Path=/; Max-Age=0');
-  broadcast();
   return { ok: true };
 }));
 app.get('/api/me', wrap((req) => ({ ...publicMe(req.user), allPerms: db.PERMS })));
 
-app.get('/api/events', (req, res) => {
-  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
-  res.flushHeaders && res.flushHeaders();
-  res.write('retry: 2000\n\n');
-  clients.add(res);
-  req.on('close', () => clients.delete(res));
-});
-
 // ---------- state ----------
-app.get('/api/state', wrap((req) => {
+app.get('/api/state', wrap(async (req) => {
   const u = req.user; const now = Date.now(); const S = db.settings();
-  const dir = directory();
+  const dir = await directory();
   const names = Object.fromEntries(dir.map((x) => [x.id, x.name]));
   const roles = Object.fromEntries(dir.map((x) => [x.id, x.role]));
-  const out = { now, settings: S, users: dir, candidates: visibleCandidates(u).map((c) => buildCandidate(c, S, now, names, roles, u)) };
+  const visible = await visibleCandidates(u);
+  const out = { now, settings: S, users: dir, candidates: [] };
+  for (const c of visible) out.candidates.push(await buildCandidate(c, S, now, names, roles, u));
   if (can(u, 'admin.all')) {
-    out.roles = db.all('SELECT r.*, (SELECT COUNT(*) FROM users WHERE role_id = r.id) AS users FROM roles r ORDER BY r.id').map((r) => ({ ...r, permissions: JSON.parse(r.permissions) }));
-    out.adminUsers = db.all('SELECT u.id, u.name, u.email, u.role_id, u.reports_to, u.active, u.created_at FROM users u ORDER BY u.name');
-    out.logins = db.all('SELECT * FROM logins ORDER BY at DESC LIMIT 500').map((l) => ({ ...l, name: names[l.user_id] || null }));
-    out.online = db.all('SELECT DISTINCT user_id FROM sessions').map((x) => x.user_id);
+    const [roleRows, userRows, adminUsers, logins, sessions] = await Promise.all([
+      q(db.supabase.from('roles').select('*').order('id')),
+      q(db.supabase.from('users').select('id, role_id')),
+      q(db.supabase.from('users').select('id, name, email, role_id, reports_to, active, created_at').order('name')),
+      q(db.supabase.from('logins').select('*').order('at', { ascending: false }).limit(500)),
+      q(db.supabase.from('sessions').select('user_id')),
+    ]);
+    out.roles = roleRows.map((r) => ({ ...r, permissions: parsePerms(r.permissions), users: userRows.filter((x) => x.role_id === r.id).length }));
+    out.adminUsers = adminUsers;
+    out.logins = logins.map((l) => ({ ...l, name: names[l.user_id] || null }));
+    out.online = [...new Set(sessions.map((x) => x.user_id))];
   }
   return out;
 }));
@@ -259,7 +252,6 @@ function zipFiles(files) {
     directory.writeUInt16LE(0, 32);
     directory.writeUInt16LE(0, 34);
     directory.writeUInt16LE(0, 36);
-    directory.writeUInt32LE(0, 38);
     directory.writeUInt32LE(offset, 42);
     filename.copy(directory, 46);
     central.push(directory);
@@ -305,8 +297,8 @@ function candidatesXlsx(rows) {
     '[Content_Types].xml': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>',
     '_rels/.rels': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
     'xl/workbook.xml': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Candidates" sheetId="1" r:id="rId1"/></sheets></workbook>',
-    'xl/_rels/workbook.xml.rels': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>',
-    'xl/styles.xml': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="22" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>',
+    'xl/_rels/workbook.xml.rels': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>',
+    'xl/styles.xml': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="22" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>',
     'xl/worksheets/sheet1.xml': `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>${columns}</cols><sheetData>${sheetRows}</sheetData><autoFilter ref="A1:${lastColumn}${allRows.length}"/></worksheet>`,
   });
 }
@@ -367,12 +359,13 @@ app.post('/api/exports/candidates', async (req, res) => {
       || ids.some((id) => !Number.isSafeInteger(id) || id < 1)
       || new Set(ids).size !== ids.length) fail(400, 'Choose a non-empty filtered list to export.');
     if (!['xlsx', 'pdf'].includes(format)) fail(400, 'Choose Excel or PDF format.');
-    const visible = new Map(visibleCandidates(u).map((c) => [c.id, c]));
+    const visible = new Map((await visibleCandidates(u)).map((c) => [c.id, c]));
     if (ids.some((id) => !visible.has(id))) fail(403, 'Some selected candidates are not available to your role.');
-    const dir = directory();
+    const dir = await directory();
     const names = Object.fromEntries(dir.map((person) => [person.id, person.name]));
     const roles = Object.fromEntries(dir.map((person) => [person.id, person.role]));
-    const candidates = ids.map((id) => buildCandidate(visible.get(id), db.settings(), Date.now(), names, roles, u));
+    const candidates = [];
+    for (const id of ids) candidates.push(await buildCandidate(visible.get(id), db.settings(), Date.now(), names, roles, u));
     const rows = candidateExportRows(candidates);
     const filename = `resume-tracker-candidates-${new Date().toISOString().slice(0, 10)}`;
     if (format === 'xlsx') {
@@ -389,7 +382,7 @@ app.post('/api/exports/candidates', async (req, res) => {
 });
 
 // ---------- sales: add candidate ----------
-app.post('/api/candidates', upload.any(), wrap((req) => {
+app.post('/api/candidates', upload.any(), wrap(async (req) => {
   const u = req.user; need(u, 'candidate.create');
   const S = db.settings(); const b = req.body;
   for (const k of ['name', 'phone', 'technology']) if (!String(b[k] || '').trim()) fail(400, 'Please fill in name, contact number and technology.');
@@ -397,86 +390,94 @@ app.post('/api/candidates', upload.any(), wrap((req) => {
   const missingDoc = docs.find((doc) => doc.required && !doc.file);
   if (missingDoc) fail(400, `Please attach ${missingDoc.label}.`);
   const now = Date.now();
-  const c = db.run('INSERT INTO candidates(name, phone, technology, created_by, created_at) VALUES(?,?,?,?,?)',
-    [b.name.trim(), b.phone.trim(), b.technology.trim(), u.id, now]);
-  const r = db.run('INSERT INTO requests(candidate_id, type, raised_by, created_at, tech_change, special, status) VALUES(?,?,?,?,?,?,?)',
-    [c, 'new', u.id, now, 0, b.special || '', 'unassigned']);
-  docs.filter((doc) => doc.file).forEach((doc) => saveFile(doc.file, c, r, 'doc', doc.label, 0, u.id, doc.key));
-  log(c, r, u.id, 'Added', 'New lead with template and documents');
-  broadcast();
-  return { id: c };
+  const c = await q(db.supabase.from('candidates').insert({
+    name: b.name.trim(), phone: b.phone.trim(), technology: b.technology.trim(), created_by: u.id, created_at: now,
+  }).select('id').single());
+  const r = await q(db.supabase.from('requests').insert({
+    candidate_id: c.id, type: 'new', raised_by: u.id, created_at: now, tech_change: 0, special: b.special || '', status: 'unassigned',
+  }).select('id').single());
+  for (const doc of docs.filter((doc) => doc.file)) await saveFile(doc.file, c.id, r.id, 'doc', doc.label, 0, u.id, doc.key);
+  await log(c.id, r.id, u.id, 'Added', 'New lead with template and documents');
+  return { id: c.id };
 }));
 
 // ---------- resume desk ----------
-function loadReq(id) { const r = db.get('SELECT * FROM requests WHERE id = ?', [id]); if (!r) fail(404, 'Request not found.'); return r; }
+async function loadReq(id) {
+  const r = await q(db.supabase.from('requests').select('*').eq('id', id).maybeSingle());
+  if (!r) fail(404, 'Request not found.');
+  return r;
+}
 function canWork(u, r) { return r.team === 'external' ? can(u, 'desk.manage') : can(u, 'resume.work') || can(u, 'desk.manage'); }
 
-app.post('/api/requests/:id/assign', wrap((req) => {
+app.post('/api/requests/:id/assign', wrap(async (req) => {
   const u = req.user; need(u, 'desk.manage');
-  const r = loadReq(req.params.id);
+  const r = await loadReq(req.params.id);
   if (r.status !== 'unassigned') fail(400, 'This request is already assigned.');
   const team = req.body.team;
   if (!['internal', 'external'].includes(team)) fail(400, 'Choose Internal or External.');
   const now = Date.now();
-  db.run(`UPDATE requests SET team = ?, status = 'accepted', assigned_by = ?, assigned_at = ?,
-    deadline_h = ?, accepted_at = ?, due_at = ?, mm_id = CASE WHEN type = 'change' THEN mm_id ELSE NULL END WHERE id = ?`,
-  [team, u.id, now, RESUME_DEADLINE_H, now, now + RESUME_DEADLINE_H * H, r.id]);
-  log(r.candidate_id, r.id, u.id, 'Sent', `${team === 'internal' ? 'Internal' : 'External'} team`);
-  broadcast(); return { ok: true };
+  await q(db.supabase.from('requests').update({
+    team, status: 'accepted', assigned_by: u.id, assigned_at: now,
+    deadline_h: RESUME_DEADLINE_H, accepted_at: now, due_at: now + RESUME_DEADLINE_H * H,
+    mm_id: r.type === 'change' ? r.mm_id : null,
+  }).eq('id', r.id));
+  await log(r.candidate_id, r.id, u.id, 'Sent', `${team === 'internal' ? 'Internal' : 'External'} team`);
+  return { ok: true };
 }));
-app.post('/api/requests/:id/done', upload.single('resume'), wrap((req) => {
-  const u = req.user; const r = loadReq(req.params.id);
+app.post('/api/requests/:id/done', upload.single('resume'), wrap(async (req) => {
+  const u = req.user; const r = await loadReq(req.params.id);
   if (!canWork(u, r)) fail(403, 'Your role does not allow this.');
   if (r.status !== 'accepted') fail(400, 'The request must be assigned before the final resume can be uploaded.');
   if (!req.file) fail(400, 'Please upload the final resume.');
   const now = Date.now();
-  const cand = db.get('SELECT * FROM candidates WHERE id = ?', [r.candidate_id]);
+  const cand = await q(db.supabase.from('candidates').select('*').eq('id', r.candidate_id).single());
   const version = cand.version + 1;
-  db.run("UPDATE requests SET status = 'done', done_at = ? WHERE id = ?", [now, r.id]);
-  db.run('UPDATE candidates SET version = ? WHERE id = ?', [version, cand.id]);
-  saveFile(req.file, cand.id, r.id, 'final', 'Resume v' + version, version, u.id);
-  log(cand.id, r.id, u.id, 'Done', `Resume v${version} uploaded${cand.mm_id ? ` · sent back to ${nameOf(cand.mm_id)}` : ''}`);
-  broadcast(); return { ok: true };
+  await q(db.supabase.from('requests').update({ status: 'done', done_at: now }).eq('id', r.id));
+  await q(db.supabase.from('candidates').update({ version }).eq('id', cand.id));
+  await saveFile(req.file, cand.id, r.id, 'final', 'Resume v' + version, version, u.id);
+  await log(cand.id, r.id, u.id, 'Done', `Resume v${version} uploaded${cand.mm_id ? ` · sent back to ${await nameOf(cand.mm_id)}` : ''}`);
+  return { ok: true };
 }));
-app.post('/api/requests/:id/extend', wrap((req) => {
+app.post('/api/requests/:id/extend', wrap(async (req) => {
   const u = req.user; need(u, 'desk.manage');
-  const r = loadReq(req.params.id);
+  const r = await loadReq(req.params.id);
   if (r.status !== 'accepted') fail(400, 'Only a running deadline can be extended.');
   if (r.extended_h) fail(400, 'This deadline has already been extended once.');
   const hours = Number(req.body.hours); const reason = String(req.body.reason || '').trim();
   if (!(hours > 0 && hours <= 168)) fail(400, 'Enter how many hours to add.');
   if (!reason) fail(400, 'Please give a reason.');
-  db.run('UPDATE requests SET extended_h = ?, extend_reason = ?, due_at = due_at + ? WHERE id = ?', [hours, reason, hours * H, r.id]);
-  log(r.candidate_id, r.id, u.id, 'Extended', `+${hours} h · ${reason}`);
-  broadcast(); return { ok: true };
+  await q(db.supabase.from('requests').update({
+    extended_h: hours, extend_reason: reason, due_at: r.due_at + hours * H,
+  }).eq('id', r.id));
+  await log(r.candidate_id, r.id, u.id, 'Extended', `+${hours} h · ${reason}`);
+  return { ok: true };
 }));
 
-app.post('/api/candidates/:id/marketing', wrap((req) => {
+app.post('/api/candidates/:id/marketing', wrap(async (req) => {
   const u = req.user; need(u, 'desk.manage');
-  const c = db.get('SELECT * FROM candidates WHERE id = ?', [req.params.id]);
+  const c = await q(db.supabase.from('candidates').select('*').eq('id', req.params.id).maybeSingle());
   if (!c) fail(404, 'Candidate not found.');
   if (c.mm_id) fail(400, 'This candidate already has a marketing team.');
-  const latest = db.get('SELECT * FROM requests WHERE candidate_id = ? ORDER BY id DESC LIMIT 1', [c.id]);
+  const latest = await q(db.supabase.from('requests').select('*').eq('candidate_id', c.id).order('id', { ascending: false }).limit(1).maybeSingle());
   if (!latest || latest.status !== 'done') fail(400, 'The latest resume request must be done first.');
-  const people = directory();
+  const people = await directory();
   const mm = people.find((person) => person.id === Number(req.body.mm_id) && person.active && person.perms.includes('profile.assign'));
   if (!mm) fail(400, 'Choose an active Marketing Manager.');
   const tls = people.filter((person) => person.active && person.reports_to === mm.id && person.perms.includes('profile.assign_sr'));
   const assignedTl = tls.length === 1 ? tls[0] : null;
   const now = Date.now();
-  db.run('UPDATE candidates SET mm_id = ?, profile_at = ?, tl_id = ?, sr_id = NULL, sr_at = NULL WHERE id = ?',
-    [mm.id, now, assignedTl ? assignedTl.id : null, c.id]);
-  log(c.id, latest.id, u.id, 'Sent to marketing', mm.name);
-  if (assignedTl) log(c.id, latest.id, u.id, 'Given to TL', `${assignedTl.name} · automatically assigned on handoff`);
-  broadcast(); return { ok: true, assigned_tl: assignedTl ? assignedTl.name : null };
+  await q(db.supabase.from('candidates').update({ mm_id: mm.id, profile_at: now, tl_id: assignedTl ? assignedTl.id : null, sr_id: null, sr_at: null }).eq('id', c.id));
+  await log(c.id, latest.id, u.id, 'Sent to marketing', mm.name);
+  if (assignedTl) await log(c.id, latest.id, u.id, 'Given to TL', `${assignedTl.name} · automatically assigned on handoff`);
+  return { ok: true, assigned_tl: assignedTl ? assignedTl.name : null };
 }));
 
 // ---------- marketing ----------
-app.post('/api/candidates/:id/assign', wrap((req) => {
+app.post('/api/candidates/:id/assign', wrap(async (req) => {
   const u = req.user;
-  const c = db.get('SELECT * FROM candidates WHERE id = ?', [req.params.id]);
+  const c = await q(db.supabase.from('candidates').select('*').eq('id', req.params.id).maybeSingle());
   if (!c || !c.mm_id) fail(404, 'Profile not found.');
-  const dir = directory(); const target = dir.find((x) => x.id === Number(req.body.user_id) && x.active);
+  const dir = await directory(); const target = dir.find((x) => x.id === Number(req.body.user_id) && x.active);
   if (!target) fail(400, 'Choose a person.');
   const isAdmin = can(u, 'admin.all');
   const byMM = u.perms.includes('profile.assign') && c.mm_id === u.id;
@@ -485,24 +486,26 @@ app.post('/api/candidates/:id/assign', wrap((req) => {
   const now = Date.now();
   if (target.perms.includes('profile.assign_sr')) {
     if (!isAdmin && !(byMM && target.reports_to === u.id)) fail(400, 'You can only choose a TL from your own team.');
-    db.run('UPDATE candidates SET tl_id = ?, sr_id = NULL, sr_at = NULL WHERE id = ?', [target.id, c.id]);
-    log(c.id, null, u.id, 'Given to TL', target.name);
+    await q(db.supabase.from('candidates').update({ tl_id: target.id, sr_id: null, sr_at: null }).eq('id', c.id));
+    await log(c.id, null, u.id, 'Given to TL', target.name);
   } else if (target.perms.includes('profile.own')) {
     const tl = dir.find((x) => x.id === target.reports_to);
     const ok = isAdmin || (byTL && target.reports_to === u.id) || (byMM && (target.reports_to === u.id || (tl && tl.reports_to === u.id)));
     if (!ok) fail(400, 'You can only choose an SR from your own team.');
-    db.run('UPDATE candidates SET sr_id = ?, sr_at = ?, tl_id = ? WHERE id = ?', [target.id, now, tl && tl.perms.includes('profile.assign_sr') ? tl.id : c.tl_id, c.id]);
-    log(c.id, null, u.id, 'Given to SR', target.name);
+    await q(db.supabase.from('candidates').update({
+      sr_id: target.id, sr_at: now, tl_id: tl && tl.perms.includes('profile.assign_sr') ? tl.id : c.tl_id,
+    }).eq('id', c.id));
+    await log(c.id, null, u.id, 'Given to SR', target.name);
   } else fail(400, 'Choose a TL or an SR.');
-  broadcast(); return { ok: true };
+  return { ok: true };
 }));
-app.post('/api/candidates/:id/change', upload.single('resume'), wrap((req) => {
+app.post('/api/candidates/:id/change', upload.single('resume'), wrap(async (req) => {
   const u = req.user;
-  const c = db.get('SELECT * FROM candidates WHERE id = ?', [req.params.id]);
+  const c = await q(db.supabase.from('candidates').select('*').eq('id', req.params.id).maybeSingle());
   if (!c || !c.mm_id) fail(404, 'Profile not found.');
   const mine = can(u, 'admin.all') || c.sr_id === u.id || c.tl_id === u.id || c.mm_id === u.id;
   if (!mine) fail(403, 'This profile is not yours.');
-  const open = db.get("SELECT id FROM requests WHERE candidate_id = ? AND status != 'done'", [c.id]);
+  const open = await q(db.supabase.from('requests').select('id').eq('candidate_id', c.id).neq('status', 'done').maybeSingle());
   if (open) fail(400, 'There is already an open request for this profile.');
   if (!req.file) fail(400, 'Please attach the latest resume.');
   const b = req.body; const now = Date.now();
@@ -512,48 +515,54 @@ app.post('/api/candidates/:id/change', upload.single('resume'), wrap((req) => {
   if (!name || !phone || !technology) fail(400, 'Please fill in candidate name, contact number and technology.');
   if (name !== c.name) fail(400, 'Refresh the profile before raising a change request.');
   if (!['yes', 'no'].includes(String(b.tech_change || ''))) fail(400, 'Choose Yes or No for Technology Change.');
-  db.run('UPDATE candidates SET phone = ?, technology = ? WHERE id = ?', [phone, technology, c.id]);
-  const r = db.run('INSERT INTO requests(candidate_id, type, raised_by, created_at, tech_change, special, status, mm_id) VALUES(?,?,?,?,?,?,?,?)',
-    [c.id, 'change', u.id, now, b.tech_change === 'yes' ? 1 : 0, b.special || '', 'unassigned', c.mm_id]);
-  saveFile(req.file, c.id, r, 'input', 'Latest resume', c.version, u.id);
-  log(c.id, r, u.id, 'Change requested', b.special ? String(b.special).slice(0, 140) : 'Resume change');
-  broadcast(); return { id: r };
+  await q(db.supabase.from('candidates').update({ phone, technology }).eq('id', c.id));
+  const r = await q(db.supabase.from('requests').insert({
+    candidate_id: c.id, type: 'change', raised_by: u.id, created_at: now,
+    tech_change: b.tech_change === 'yes' ? 1 : 0, special: b.special || '', status: 'unassigned', mm_id: c.mm_id,
+  }).select('id').single());
+  await saveFile(req.file, c.id, r.id, 'input', 'Latest resume', c.version, u.id);
+  await log(c.id, r.id, u.id, 'Change requested', b.special ? String(b.special).slice(0, 140) : 'Resume change');
+  return { id: r.id };
 }));
 
 // ---------- files ----------
-app.get('/api/files/:id', (req, res) => {
-  const f = db.get('SELECT * FROM files WHERE id = ?', [req.params.id]);
+app.get('/api/files/:id', wrap(async (req, res) => {
+  const f = await q(db.supabase.from('files').select('*').eq('id', req.params.id).maybeSingle());
   if (!f) return res.status(404).send('Not found');
-  const c = db.get('SELECT * FROM candidates WHERE id = ?', [f.candidate_id]);
-  const visible = c && visibleCandidates(req.user).some((candidate) => candidate.id === f.candidate_id);
-  if (!visible || (isRestrictedDocument(f, db.settings()) && !canSeeRestricted(req.user, c))) return res.status(403).send('Not allowed');
-  res.download(path.join(db.UPLOAD_DIR, f.stored), f.name);
-});
+  const c = await q(db.supabase.from('candidates').select('*').eq('id', f.candidate_id).maybeSingle());
+  const visible = c && (await visibleCandidates(req.user)).some((candidate) => candidate.id === f.candidate_id);
+  if (!visible || (isRestrictedDocument(f, db.settings()) && !(await canSeeRestricted(req.user, c)))) return res.status(403).send('Not allowed');
+  const buffer = await db.downloadFile(f.stored);
+  return res.attachment(f.name).send(buffer);
+}));
 
 // ---------- admin ----------
 const validPerms = (list) => [].concat(list || []).filter((p) => db.PERMS[p]);
-app.post('/api/roles', wrap((req) => {
+app.post('/api/roles', wrap(async (req) => {
   need(req.user, 'admin.all');
   const name = String(req.body.name || '').trim(); if (!name) fail(400, 'Give the role a name.');
-  if (db.get('SELECT id FROM roles WHERE lower(name) = lower(?)', [name])) fail(400, 'A role with this name already exists.');
-  const id = db.run('INSERT INTO roles(name, permissions, created_at) VALUES(?,?,?)', [name, JSON.stringify(validPerms(req.body.permissions)), Date.now()]);
-  broadcast(); return { id };
+  const dup = await q(db.supabase.from('roles').select('id').ilike('name', name).maybeSingle());
+  if (dup) fail(400, 'A role with this name already exists.');
+  const row = await q(db.supabase.from('roles').insert({ name, permissions: validPerms(req.body.permissions), created_at: Date.now() }).select('id').single());
+  return { id: row.id };
 }));
-app.put('/api/roles/:id', wrap((req) => {
+app.put('/api/roles/:id', wrap(async (req) => {
   need(req.user, 'admin.all');
   const name = String(req.body.name || '').trim(); if (!name) fail(400, 'Give the role a name.');
-  if (db.get('SELECT id FROM roles WHERE lower(name) = lower(?) AND id != ?', [name, req.params.id])) fail(400, 'A role with this name already exists.');
+  const dup = await q(db.supabase.from('roles').select('id').ilike('name', name).neq('id', req.params.id).maybeSingle());
+  if (dup) fail(400, 'A role with this name already exists.');
   const perms = validPerms(req.body.permissions);
+  const role = await q(db.supabase.from('roles').select('id').eq('id', req.params.id).single());
   if (Number(req.params.id) === req.user.role_id && !perms.includes('admin.all')) fail(400, 'You cannot remove Admin access from your own role.');
-  db.run('UPDATE roles SET name = ?, permissions = ? WHERE id = ?', [name, JSON.stringify(perms), req.params.id]);
-  broadcast(); return { ok: true };
+  await q(db.supabase.from('roles').update({ name, permissions: perms }).eq('id', role.id));
+  return { ok: true };
 }));
-app.delete('/api/roles/:id', wrap((req) => {
+app.delete('/api/roles/:id', wrap(async (req) => {
   need(req.user, 'admin.all');
-  const n = db.get('SELECT COUNT(*) AS n FROM users WHERE role_id = ?', [req.params.id]).n;
-  if (n) fail(400, `${n} user(s) still have this role. Move them to another role first.`);
-  db.run('DELETE FROM roles WHERE id = ?', [req.params.id]);
-  broadcast(); return { ok: true };
+  const users = await q(db.supabase.from('users').select('id').eq('role_id', req.params.id));
+  if (users.length) fail(400, `${users.length} user(s) still have this role. Move them to another role first.`);
+  await q(db.supabase.from('roles').delete().eq('id', req.params.id));
+  return { ok: true };
 }));
 // Which kind of user a role makes, from its access: SR, Marketing TL, or anything else.
 function roleKind(perms) {
@@ -562,14 +571,15 @@ function roleKind(perms) {
   if (perms.includes('profile.assign_sr')) return 'tl';
   return 'other';
 }
-function userBody(b, id) {
+async function userBody(b, id) {
   const name = String(b.name || '').trim(); const email = String(b.email || '').trim().toLowerCase();
   if (!name || !/^\S+@\S+\.\S+$/.test(email)) fail(400, 'Enter a name and a valid email.');
-  if (db.get('SELECT id FROM users WHERE lower(email) = ? AND id != ?', [email, id || 0])) fail(400, 'Another user already has this email.');
-  const role = db.get('SELECT * FROM roles WHERE id = ?', [b.role_id]);
+  const dup = await q(db.supabase.from('users').select('id').ilike('email', email).neq('id', id || 0).maybeSingle());
+  if (dup) fail(400, 'Another user already has this email.');
+  const role = await q(db.supabase.from('roles').select('*').eq('id', b.role_id).maybeSingle());
   if (!role) fail(400, 'Choose a role.');
-  const dir = directory();
-  const kind = roleKind(JSON.parse(role.permissions));
+  const dir = await directory();
+  const kind = roleKind(parsePerms(role.permissions));
   let reportsTo = null;
   if (kind === 'sr' || kind === 'tl') {
     const mm = dir.find((x) => x.id === Number(b.mm_id) && x.perms.includes('profile.assign'));
@@ -585,42 +595,50 @@ function userBody(b, id) {
   if (reportsTo && reportsTo === Number(id)) fail(400, 'A user cannot report to themselves.');
   return { name, email, role_id: role.id, reports_to: reportsTo, active: b.active === false || b.active === 'false' ? 0 : 1 };
 }
-app.post('/api/users', wrap((req) => {
+app.post('/api/users', wrap(async (req) => {
   need(req.user, 'admin.all');
-  const v = userBody(req.body);
+  const v = await userBody(req.body);
   if (String(req.body.password || '').length < 8) fail(400, 'Set a password of at least 8 characters.');
-  const id = db.run('INSERT INTO users(name, email, pass, role_id, reports_to, active, created_at, must_change) VALUES(?,?,?,?,?,?,?,0)',
-    [v.name, v.email, db.hashPassword(req.body.password), v.role_id, v.reports_to, v.active, Date.now()]);
-  broadcast(); return { id };
+  const row = await q(db.supabase.from('users').insert({
+    name: v.name, email: v.email, pass: db.hashPassword(req.body.password), role_id: v.role_id,
+    reports_to: v.reports_to, active: v.active, created_at: Date.now(), must_change: false,
+  }).select('id').single());
+  return { id: row.id };
 }));
-app.put('/api/users/:id', wrap((req) => {
+app.put('/api/users/:id', wrap(async (req) => {
   need(req.user, 'admin.all');
-  const v = userBody(req.body, req.params.id);
+  const v = await userBody(req.body, req.params.id);
   if (Number(req.params.id) === req.user.id && !v.active) fail(400, 'You cannot deactivate yourself.');
-  db.run('UPDATE users SET name = ?, email = ?, role_id = ?, reports_to = ?, active = ? WHERE id = ?', [v.name, v.email, v.role_id, v.reports_to, v.active, req.params.id]);
+  await q(db.supabase.from('users').update({
+    name: v.name, email: v.email, role_id: v.role_id, reports_to: v.reports_to, active: v.active,
+  }).eq('id', req.params.id));
   if (req.body.password) {
     if (String(req.body.password).length < 8) fail(400, 'Use at least 8 characters for the new password.');
-    db.run('UPDATE users SET pass = ?, must_change = 0 WHERE id = ?', [db.hashPassword(req.body.password), req.params.id]);
+    await q(db.supabase.from('users').update({ pass: db.hashPassword(req.body.password), must_change: false }).eq('id', req.params.id));
   }
-  if (!v.active) db.run('DELETE FROM sessions WHERE user_id = ?', [req.params.id]);
-  broadcast(); return { ok: true };
+  if (!v.active) await q(db.supabase.from('sessions').delete().eq('user_id', req.params.id));
+  return { ok: true };
 }));
-app.delete('/api/users/:id', wrap((req) => {
+app.delete('/api/users/:id', wrap(async (req) => {
   need(req.user, 'admin.all');
   const id = Number(req.params.id);
   if (id === req.user.id) fail(400, 'You cannot remove yourself.');
-  const used = db.get(`SELECT (SELECT COUNT(*) FROM candidates WHERE created_by = ?1 OR mm_id = ?1 OR tl_id = ?1 OR sr_id = ?1)
-    + (SELECT COUNT(*) FROM requests WHERE raised_by = ?1) + (SELECT COUNT(*) FROM users WHERE reports_to = ?1) AS n`, [id]).n;
+  const [cands, reqs, reports] = await Promise.all([
+    q(db.supabase.from('candidates').select('id').or(`created_by.eq.${id},mm_id.eq.${id},tl_id.eq.${id},sr_id.eq.${id}`)),
+    q(db.supabase.from('requests').select('id').eq('raised_by', id)),
+    q(db.supabase.from('users').select('id').eq('reports_to', id)),
+  ]);
+  const used = cands.length + reqs.length + reports.length;
   if (used) fail(400, 'This user has history or a team. Make them inactive instead.');
-  db.run('DELETE FROM sessions WHERE user_id = ?', [id]);
-  db.run('DELETE FROM users WHERE id = ?', [id]);
-  broadcast(); return { ok: true };
+  await q(db.supabase.from('sessions').delete().eq('user_id', id));
+  await q(db.supabase.from('users').delete().eq('id', id));
+  return { ok: true };
 }));
-app.put('/api/settings', wrap((req) => {
+app.put('/api/settings', wrap(async (req) => {
   need(req.user, 'admin.all');
   const b = req.body;
-  if (b.admin_after_h !== undefined) db.setSetting('admin_after_h', Math.max(1, Number(b.admin_after_h) || 24));
-  if (b.sr_assign_h !== undefined) db.setSetting('sr_assign_h', Math.max(1, Number(b.sr_assign_h) || 24));
+  if (b.admin_after_h !== undefined) await db.setSetting('admin_after_h', Math.max(1, Number(b.admin_after_h) || 24));
+  if (b.sr_assign_h !== undefined) await db.setSetting('sr_assign_h', Math.max(1, Number(b.sr_assign_h) || 24));
   if (b.documents !== undefined) {
     if (!Array.isArray(b.documents) || b.documents.length !== db.settings().documents.length) fail(400, 'Update the labels for all five documents.');
     const labelsByKey = new Map(b.documents.map((doc) => [doc && doc.key, String(doc && doc.label || '').trim()]));
@@ -629,41 +647,43 @@ app.put('/api/settings', wrap((req) => {
       if (!label) fail(400, 'Document labels cannot be empty.');
       return { ...doc, label };
     });
-    db.setSetting('documents', documents);
+    await db.setSetting('documents', documents);
   }
-  broadcast(); return { ok: true };
+  return { ok: true };
 }));
 
-// ---------- static frontend ----------
+// ---------- static frontend (local dev; Vercel serves public/ itself) ----------
 app.use(express.static(path.join(__dirname, '..', 'public')));
 app.get('*', (req, res) => res.sendFile(path.join(__dirname, '..', 'public', 'index.html')));
 
 app.use((err, req, res, next) => res.status(400).json({ error: err.code === 'LIMIT_FILE_SIZE' ? 'A file is larger than 20 MB.' : err.message }));
 
-db.open().then(() => {
-  const pending = db.all("SELECT id, assigned_at, created_at FROM requests WHERE status = 'sent' AND team IN ('internal', 'external')");
+// One-time cleanup of legacy 'sent' requests, then settings cache load.
+async function init() {
+  await db.init();
+  const pending = await q(db.supabase.from('requests').select('id, assigned_at, created_at').eq('status', 'sent').in('team', ['internal', 'external']));
   for (const r of pending) {
     const assignedAt = r.assigned_at || r.created_at || Date.now();
-    db.run("UPDATE requests SET status = 'accepted', deadline_h = ?, accepted_at = ?, due_at = ? WHERE id = ?",
-      [RESUME_DEADLINE_H, assignedAt, assignedAt + RESUME_DEADLINE_H * H, r.id]);
+    await q(db.supabase.from('requests').update({
+      status: 'accepted', deadline_h: RESUME_DEADLINE_H, accepted_at: assignedAt, due_at: assignedAt + RESUME_DEADLINE_H * H,
+    }).eq('id', r.id));
   }
-  if (pending.length) db.flush();
-  const server = app.listen(PORT, () => console.log(`Resume Tracker running on http://localhost:${PORT}`));
-  server.on('error', (error) => {
-    if (error.code === 'EADDRINUSE') {
-      console.error(`Port ${PORT} is already in use. Stop the other app process or change PORT in .env.`);
-    } else {
-      console.error(`Could not start the server on port ${PORT}:`, error.message);
-    }
-    clearInterval(pingTimer);
-    clearTimeout(escTimer);
+}
+
+if (require.main === module) {
+  const PORT = Number(process.env.PORT || 3000);
+  init().then(() => {
+    const server = app.listen(PORT, () => console.log(`Resume Tracker running on http://localhost:${PORT}`));
+    server.on('error', (error) => {
+      if (error.code === 'EADDRINUSE') console.error(`Port ${PORT} is already in use. Stop the other app process or change PORT in .env.`);
+      else console.error('Could not start the server on port', PORT, error.message);
+      process.exitCode = 1;
+    });
+  }).catch((error) => {
+    console.error('Could not initialize the database:', error);
     process.exitCode = 1;
   });
-}).catch((error) => {
-  console.error('Could not initialize the database:', error);
-  clearInterval(pingTimer);
-  clearTimeout(escTimer);
-  process.exitCode = 1;
-});
-process.on('SIGINT', () => { db.flush(); process.exit(0); });
-process.on('SIGTERM', () => { db.flush(); process.exit(0); });
+}
+
+module.exports = app;
+module.exports.init = init;

@@ -4,7 +4,7 @@ import { renderLogin } from './login.js';
 const root = document.getElementById('app');
 const modalRoot = document.getElementById('modal-root');
 const H = 3600e3, DAY = 24 * H, RESUME_DEADLINE_H = 48;
-let ME = null, S = null, offset = 0, dirtyForm = false, pending = false, sse = null;
+let ME = null, S = null, offset = 0, dirtyForm = false, pending = false, poll = null;
 const F = {};   // filter state per view
 const UI = {};  // selections (timeline row, external candidate, etc.)
 let Q = '';     // header search
@@ -15,7 +15,7 @@ async function api(url, { method = 'GET', body, form } = {}) {
   else if (body !== undefined) { opts.body = JSON.stringify(body); opts.headers['Content-Type'] = 'application/json'; }
   const res = await fetch(url, opts);
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && url !== '/api/login' && ME) { ME = null; if (sse) sse.close(); showLogin(); throw new Error('Please sign in again.'); }
+  if (res.status === 401 && url !== '/api/login' && ME) { ME = null; if (poll) clearInterval(poll); showLogin(); throw new Error('Please sign in again.'); }
   if (!res.ok) throw new Error(data.error || 'Something went wrong.');
   return data;
 }
@@ -763,7 +763,7 @@ function candInfo(c, r) {
     <div style="display:block"><span>Resumes</span><div class="acts" style="margin-top:6px">${c.files.filter((f) => f.kind !== 'doc' && (!r || f.request_id === r.id || f.kind === 'final')).map(fileLink).join(' · ') || '-'}</div></div></div>`;
 }
 const ACTIONS = {
-  logout: async () => { await api('/api/logout', { method: 'POST' }).catch(() => {}); ME = null; S = null; if (sse) sse.close(); location.hash = ''; showLogin(); },
+  logout: async () => { await api('/api/logout', { method: 'POST' }).catch(() => {}); ME = null; S = null; if (poll) clearInterval(poll); location.hash = ''; showLogin(); },
   password: () => modal('Change password', '', `<label class="field">Current password<input class="inp" type="password" name="current" required autocomplete="current-password"></label><label class="field">New password<input class="inp" type="password" name="next" minlength="8" required autocomplete="new-password"></label>`, { onSubmit: async (fd) => { await api('/api/me/password', { method: 'POST', body: Object.fromEntries(fd) }); toast('Password changed'); } }),
   assign: (d) => {
     const r = findReq(d.r); const c = r.cand;
@@ -951,17 +951,12 @@ function notifyPending() {
   document.getElementById('toast').append(t); setTimeout(() => { t.remove(); notified = false; }, 8000);
 }
 function connect() {
-  if (sse) sse.close();
-  sse = new EventSource('/api/events');
-  let first = true;
-  sse.addEventListener('update', () => refresh().catch(() => {}));
-  // after a dropped connection, catch up on anything missed
-  sse.onopen = () => { if (!first) refresh().catch(() => {}); first = false; };
-  sse.onerror = () => { if (!ME) sse.close(); };
+  if (poll) clearInterval(poll);
+  // Live updates via polling (serverless hosts have no persistent connections).
+  poll = setInterval(() => { if (ME) refresh().catch(() => {}); }, 5000);
 }
 function showLogin() { modalRoot.innerHTML = ''; renderLogin(root, api, async (me) => { ME = await api('/api/me'); await refresh(); connect(); }); }
 setInterval(() => { if (ME && S) render(); }, 30000);           // countdowns and 'late by' times tick on
-setInterval(() => { if (ME) refresh().catch(() => {}); }, 30000); // safety net if a proxy blocks live updates
 document.addEventListener('visibilitychange', () => { if (!document.hidden && ME) refresh().catch(() => {}); });
 (async () => {
   try { ME = await api('/api/me'); await refresh(); connect(); }
