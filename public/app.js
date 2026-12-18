@@ -955,10 +955,15 @@ function connect() {
   // Live updates via polling (serverless hosts have no persistent connections).
   poll = setInterval(() => { if (ME) refresh().catch(() => {}); }, 5000);
 }
-function showLogin() { modalRoot.innerHTML = ''; renderLogin(root, api, async (me) => { ME = await api('/api/me'); await refresh(); connect(); }); }
+async function startSession() {
+  // me + state in parallel: one round-trip instead of two sequential ones
+  const [me, data] = await Promise.all([api('/api/me'), api('/api/state')]);
+  ME = me; S = data; offset = data.now - Date.now(); render(); connect();
+}
+function showLogin() { modalRoot.innerHTML = ''; renderLogin(root, api, startSession); }
 setInterval(() => { if (ME && S) render(); }, 30000);           // countdowns and 'late by' times tick on
 document.addEventListener('visibilitychange', () => { if (!document.hidden && ME) refresh().catch(() => {}); });
 (async () => {
-  try { ME = await api('/api/me'); await refresh(); connect(); }
+  try { await startSession(); }
   catch { showLogin(); }
 })();

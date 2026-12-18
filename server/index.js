@@ -4,7 +4,6 @@ const zlib = require('zlib');
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 const express = require('express');
 const multer = require('multer');
-const PDFDocument = require('pdfkit');
 const db = require('./db');
 
 const H = 3600e3;
@@ -55,8 +54,15 @@ async function userRow(id) {
 async function auth(req, res, next) {
   try {
     const token = cookies(req).rt_session;
-    const s = token ? await q(db.supabase.from('sessions').select('*').eq('token', token).maybeSingle()) : null;
-    const u = s && await userRow(s.user_id);
+    // one round-trip: session + user + role joined
+    const s = token ? await q(db.supabase.from('sessions').select('*, users(*, roles(name, permissions))').eq('token', token).maybeSingle()) : null;
+    let u = null;
+    if (s && s.users) {
+      u = s.users;
+      u.role = u.roles ? u.roles.name : null;
+      u.perms = u.roles ? parsePerms(u.roles.permissions) : [];
+      delete u.roles;
+    }
     if (!u || !u.active || Date.now() - s.created_at > 7 * 24 * H) return res.status(401).json({ error: 'Please sign in.' });
     req.user = u; req.session = s;
     next();
@@ -99,7 +105,11 @@ async function buildCandidate(c, S, now, names, roles, u) {
   delete candidate.checklist;
   const displayName = (id) => id ? names[id] || 'Removed user' : null;
   const hideSalesName = can(u, 'resume.work') && !can(u, 'desk.manage') && !can(u, 'admin.all');
-  const reqRows = await q(db.supabase.from('requests').select('*').eq('candidate_id', c.id).order('id'));
+  const [reqRows, fileRows, eventRows] = await Promise.all([
+    q(db.supabase.from('requests').select('*').eq('candidate_id', c.id).order('id')),
+    q(db.supabase.from('files').select('id, request_id, kind, label, name, size, version, at, doc_key').eq('candidate_id', c.id).order('id')),
+    q(db.supabase.from('events').select('id, action, detail, at, actor_id').eq('candidate_id', c.id).order('at').order('id')),
+  ]);
   const reqs = reqRows.map((r) => {
     const state = reqState(r, now);
     return { ...r, state, raised_by_name: hideSalesName ? 'Hidden' : displayName(r.raised_by), mm_name: displayName(r.mm_id),
@@ -111,11 +121,7 @@ async function buildCandidate(c, S, now, names, roles, u) {
   let profile_status = null;
   if (c.mm_id) profile_status = open && open.type === 'change' ? 'change' : !c.sr_id ? 'needs_sr' : 'with_sr';
   const mkt_escalated = !!(c.profile_at && !c.sr_id && now - c.profile_at > S.sr_assign_h * H);
-  const fileRows = await q(db.supabase.from('files').select('id, request_id, kind, label, name, size, version, at, doc_key')
-    .eq('candidate_id', c.id).order('id'));
   const restrictedOk = await canSeeRestricted(u, c);
-  const eventRows = await q(db.supabase.from('events').select('id, action, detail, at, actor_id')
-    .eq('candidate_id', c.id).order('at').order('id'));
   return {
     ...candidate, waiting_marketing, marketing_wait_ms: waiting_marketing ? now - cur.done_at : null,
     created_by_name: hideSalesName ? 'Hidden' : displayName(c.created_by), mm_name: displayName(c.mm_id), tl_name: displayName(c.tl_id), sr_name: displayName(c.sr_id),
@@ -133,9 +139,11 @@ async function buildCandidate(c, S, now, names, roles, u) {
 async function visibleCandidates(u) {
   const all = await q(db.supabase.from('candidates').select('*').order('created_at', { ascending: false }));
   if (can(u, 'desk.manage')) return all;
-  const reports = await q(db.supabase.from('users').select('id').eq('reports_to', u.id));
+  const [reports, internalRows] = await Promise.all([
+    q(db.supabase.from('users').select('id').eq('reports_to', u.id)),
+    q(db.supabase.from('requests').select('candidate_id').eq('team', 'internal')),
+  ]);
   const team = new Set([u.id, ...reports.map((x) => x.id)]);
-  const internalRows = await q(db.supabase.from('requests').select('candidate_id').eq('team', 'internal'));
   const internal = new Set(internalRows.map((x) => x.candidate_id));
   return all.filter((c) =>
     (u.perms.includes('candidate.create') && team.has(c.created_by)) ||
@@ -144,9 +152,13 @@ async function visibleCandidates(u) {
     (u.perms.includes('profile.assign_sr') && c.tl_id === u.id) ||
     (u.perms.includes('profile.own') && c.sr_id === u.id));
 }
+let dirCache = { at: 0, data: null };
+function invalidateDirectory() { dirCache.data = null; }
 async function directory() {
+  if (dirCache.data && Date.now() - dirCache.at < 5000) return dirCache.data;
   const rows = await q(db.supabase.from('users').select('id, name, reports_to, active, role_id, roles(name, permissions)').order('name'));
-  return rows.map((u) => ({ id: u.id, name: u.name, reports_to: u.reports_to, active: !!u.active, role: u.roles ? u.roles.name : null, perms: u.roles ? parsePerms(u.roles.permissions) : [] }));
+  dirCache = { at: Date.now(), data: rows.map((u) => ({ id: u.id, name: u.name, reports_to: u.reports_to, active: !!u.active, role: u.roles ? u.roles.name : null, perms: u.roles ? parsePerms(u.roles.permissions) : [] })) };
+  return dirCache.data;
 }
 const publicMe = (u) => ({ id: u.id, name: u.name, email: u.email, role: u.role, perms: u.perms, reports_to: u.reports_to });
 
@@ -169,8 +181,10 @@ app.post('/api/login', wrap(async (req, res) => {
 }));
 app.use('/api', auth);
 app.post('/api/logout', wrap(async (req, res) => {
-  await q(db.supabase.from('logins').update({ logout_at: Date.now() }).eq('id', req.session.login_id));
-  await q(db.supabase.from('sessions').delete().eq('token', req.session.token));
+  await Promise.all([
+    q(db.supabase.from('logins').update({ logout_at: Date.now() }).eq('id', req.session.login_id)),
+    q(db.supabase.from('sessions').delete().eq('token', req.session.token)),
+  ]);
   res.setHeader('Set-Cookie', 'rt_session=; HttpOnly; Path=/; Max-Age=0');
   return { ok: true };
 }));
@@ -179,12 +193,10 @@ app.get('/api/me', wrap((req) => ({ ...publicMe(req.user), allPerms: db.PERMS })
 // ---------- state ----------
 app.get('/api/state', wrap(async (req) => {
   const u = req.user; const now = Date.now(); const S = db.settings();
-  const dir = await directory();
+  const [dir, visible] = await Promise.all([directory(), visibleCandidates(u)]);
   const names = Object.fromEntries(dir.map((x) => [x.id, x.name]));
   const roles = Object.fromEntries(dir.map((x) => [x.id, x.role]));
-  const visible = await visibleCandidates(u);
-  const out = { now, settings: S, users: dir, candidates: [] };
-  for (const c of visible) out.candidates.push(await buildCandidate(c, S, now, names, roles, u));
+  const out = { now, settings: S, users: dir, candidates: await Promise.all(visible.map((c) => buildCandidate(c, S, now, names, roles, u))) };
   if (can(u, 'admin.all')) {
     const [roleRows, userRows, adminUsers, logins, sessions] = await Promise.all([
       q(db.supabase.from('roles').select('*').order('id')),
@@ -321,6 +333,7 @@ function candidateExportRows(candidates) {
   }));
 }
 function candidatesPdf(rows) {
+  const PDFDocument = require('pdfkit'); // lazy: keeps cold starts fast
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({ size: 'A4', margin: 40 });
     const chunks = [];
@@ -544,6 +557,7 @@ app.post('/api/roles', wrap(async (req) => {
   const dup = await q(db.supabase.from('roles').select('id').ilike('name', name).maybeSingle());
   if (dup) fail(400, 'A role with this name already exists.');
   const row = await q(db.supabase.from('roles').insert({ name, permissions: validPerms(req.body.permissions), created_at: Date.now() }).select('id').single());
+  invalidateDirectory();
   return { id: row.id };
 }));
 app.put('/api/roles/:id', wrap(async (req) => {
@@ -555,6 +569,7 @@ app.put('/api/roles/:id', wrap(async (req) => {
   const role = await q(db.supabase.from('roles').select('id').eq('id', req.params.id).single());
   if (Number(req.params.id) === req.user.role_id && !perms.includes('admin.all')) fail(400, 'You cannot remove Admin access from your own role.');
   await q(db.supabase.from('roles').update({ name, permissions: perms }).eq('id', role.id));
+  invalidateDirectory();
   return { ok: true };
 }));
 app.delete('/api/roles/:id', wrap(async (req) => {
@@ -562,6 +577,7 @@ app.delete('/api/roles/:id', wrap(async (req) => {
   const users = await q(db.supabase.from('users').select('id').eq('role_id', req.params.id));
   if (users.length) fail(400, `${users.length} user(s) still have this role. Move them to another role first.`);
   await q(db.supabase.from('roles').delete().eq('id', req.params.id));
+  invalidateDirectory();
   return { ok: true };
 }));
 // Which kind of user a role makes, from its access: SR, Marketing TL, or anything else.
@@ -603,6 +619,7 @@ app.post('/api/users', wrap(async (req) => {
     name: v.name, email: v.email, pass: db.hashPassword(req.body.password), role_id: v.role_id,
     reports_to: v.reports_to, active: v.active, created_at: Date.now(), must_change: false,
   }).select('id').single());
+  invalidateDirectory();
   return { id: row.id };
 }));
 app.put('/api/users/:id', wrap(async (req) => {
@@ -617,6 +634,7 @@ app.put('/api/users/:id', wrap(async (req) => {
     await q(db.supabase.from('users').update({ pass: db.hashPassword(req.body.password), must_change: false }).eq('id', req.params.id));
   }
   if (!v.active) await q(db.supabase.from('sessions').delete().eq('user_id', req.params.id));
+  invalidateDirectory();
   return { ok: true };
 }));
 app.delete('/api/users/:id', wrap(async (req) => {
@@ -632,6 +650,7 @@ app.delete('/api/users/:id', wrap(async (req) => {
   if (used) fail(400, 'This user has history or a team. Make them inactive instead.');
   await q(db.supabase.from('sessions').delete().eq('user_id', id));
   await q(db.supabase.from('users').delete().eq('id', id));
+  invalidateDirectory();
   return { ok: true };
 }));
 app.put('/api/settings', wrap(async (req) => {
@@ -658,16 +677,9 @@ app.get('*', (req, res) => res.sendFile(path.join(__dirname, '..', 'public', 'in
 
 app.use((err, req, res, next) => res.status(400).json({ error: err.code === 'LIMIT_FILE_SIZE' ? 'A file is larger than 20 MB.' : err.message }));
 
-// One-time cleanup of legacy 'sent' requests, then settings cache load.
+// Load the settings cache. Vercel cold starts stay cheap: no extra queries here.
 async function init() {
   await db.init();
-  const pending = await q(db.supabase.from('requests').select('id, assigned_at, created_at').eq('status', 'sent').in('team', ['internal', 'external']));
-  for (const r of pending) {
-    const assignedAt = r.assigned_at || r.created_at || Date.now();
-    await q(db.supabase.from('requests').update({
-      status: 'accepted', deadline_h: RESUME_DEADLINE_H, accepted_at: assignedAt, due_at: assignedAt + RESUME_DEADLINE_H * H,
-    }).eq('id', r.id));
-  }
 }
 
 if (require.main === module) {
