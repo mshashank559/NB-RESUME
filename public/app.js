@@ -712,6 +712,7 @@ function adminProfileActions(c) {
   if (c.mm_id && !c.open_request) actions.push(btn('Raise change', 'change', { c: c.id }, 'bs'));
   actions.push(btn('History', 'history', { c: c.id }, 'bs'));
   actions.push(btn('View', 'view', { c: c.id }, 'bs'));
+  if (has('desk.manage') || has('admin.all')) actions.push(btn('Delete', 'delete-candidate', { c: c.id }, 'bd'));
   return `<div class="acts">${actions.join('')}</div>`;
 }
 VIEWS['admin-profiles'] = () => {
