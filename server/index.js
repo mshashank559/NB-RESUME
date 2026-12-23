@@ -88,13 +88,22 @@ const pick = (files, name) => (files || []).find((f) => f.fieldname === name);
 
 // ---------- derived state ----------
 function reqState(r, now) { return r.status === 'accepted' && r.due_at && now > r.due_at ? 'escalated' : r.status; }
+// One bulk decision for every restricted-document check in /api/state.
+// Single-file downloads use canSeeRestricted() below.
+async function restrictedCandidateIds(u, candidates) {
+  if (can(u, 'admin.all') || can(u, 'desk.manage')) return new Set(candidates.map((c) => c.id));
+  const allowed = new Set();
+  const needsSales = can(u, 'candidate.create') && candidates.some((c) => c.mm_id !== u.id);
+  const reports = needsSales ? await q(db.supabase.from('users').select('id').eq('reports_to', u.id)) : [];
+  const salesTeam = new Set([u.id, ...reports.map((x) => x.id)]);
+  for (const c of candidates) {
+    if (c.mm_id && c.mm_id === u.id) allowed.add(c.id);
+    else if (needsSales && salesTeam.has(c.created_by)) allowed.add(c.id);
+  }
+  return allowed;
+}
 async function canSeeRestricted(u, c) {
-  // One helper for every restricted-document decision (state + file download).
-  if (can(u, 'admin.all') || can(u, 'desk.manage')) return true;
-  if (c.mm_id && c.mm_id === u.id) return true;
-  if (!can(u, 'candidate.create')) return false;
-  const leader = await q(db.supabase.from('users').select('id').eq('id', c.created_by).eq('reports_to', u.id).maybeSingle());
-  return c.created_by === u.id || !!leader;
+  return (await restrictedCandidateIds(u, [c])).has(c.id);
 }
 function isRestrictedDocument(file, S) {
   if (file.kind !== 'doc') return false;
@@ -102,12 +111,13 @@ function isRestrictedDocument(file, S) {
   const doc = S.documents.find((item) => item.key === file.doc_key);
   return !doc || doc.restricted;
 }
-async function buildCandidate(c, S, now, names, roles, u) {
+async function buildCandidate(c, S, now, names, roles, u, data, restrictedOk) {
   const candidate = { ...c };
   delete candidate.checklist;
   const displayName = (id) => id ? names[id] || 'Removed user' : null;
   const hideSalesName = can(u, 'resume.work') && !can(u, 'desk.manage') && !can(u, 'admin.all');
-  const [reqRows, fileRows, eventRows] = await Promise.all([
+  // data = preloaded { requests, files, events } for this candidate (batch path in /api/state)
+  const [reqRows, fileRows, eventRows] = data ? [data.requests, data.files, data.events] : await Promise.all([
     q(db.supabase.from('requests').select('*').eq('candidate_id', c.id).order('id')),
     q(db.supabase.from('files').select('id, request_id, kind, label, name, size, version, at, doc_key').eq('candidate_id', c.id).order('id')),
     q(db.supabase.from('events').select('id, action, detail, at, actor_id').eq('candidate_id', c.id).order('at').order('id')),
@@ -123,14 +133,14 @@ async function buildCandidate(c, S, now, names, roles, u) {
   let profile_status = null;
   if (c.mm_id) profile_status = open && open.type === 'change' ? 'change' : !c.sr_id ? 'needs_sr' : 'with_sr';
   const mkt_escalated = !!(c.profile_at && !c.sr_id && now - c.profile_at > S.sr_assign_h * H);
-  const restrictedOk = await canSeeRestricted(u, c);
+  const restrictedOkNow = restrictedOk !== undefined ? restrictedOk : await canSeeRestricted(u, c);
   return {
     ...candidate, waiting_marketing, marketing_wait_ms: waiting_marketing ? now - cur.done_at : null,
     created_by_name: hideSalesName ? 'Hidden' : displayName(c.created_by), mm_name: displayName(c.mm_id), tl_name: displayName(c.tl_id), sr_name: displayName(c.sr_id),
     requests: reqs, current: cur, open_request: open,
     status: !cur ? 'unassigned' : cur.state,
     profile_status, mkt_escalated,
-    files: fileRows.filter((f) => !isRestrictedDocument(f, S) || restrictedOk),
+    files: fileRows.filter((f) => !isRestrictedDocument(f, S) || restrictedOkNow),
     events: eventRows.map((e) => ({
       ...e,
       actor_name: hideSalesName && ['Added', 'Change requested'].includes(e.action) ? 'Hidden' : displayName(e.actor_id),
@@ -203,7 +213,22 @@ app.get('/api/state', wrap(async (req) => {
   const [dir, visible] = await Promise.all([directory(), visibleCandidates(u)]);
   const names = Object.fromEntries(dir.map((x) => [x.id, x.name]));
   const roles = Object.fromEntries(dir.map((x) => [x.id, x.role]));
-  const out = { now, settings: S, users: dir, candidates: await Promise.all(visible.map((c) => buildCandidate(c, S, now, names, roles, u))) };
+  // Batch every candidate's requests/files/events in 3 queries instead of one set per candidate.
+  const ids = visible.map((c) => c.id);
+  const [reqRows, fileRows, eventRows, restricted] = ids.length ? await Promise.all([
+    q(db.supabase.from('requests').select('*').in('candidate_id', ids).order('id')),
+    q(db.supabase.from('files').select('id, candidate_id, request_id, kind, label, name, size, version, at, doc_key').in('candidate_id', ids).order('id')),
+    q(db.supabase.from('events').select('id, candidate_id, action, detail, at, actor_id').in('candidate_id', ids).order('at').order('id')),
+    restrictedCandidateIds(u, visible),
+  ]) : [[], [], [], new Set()];
+  const groupByCand = (rows) => {
+    const map = new Map();
+    for (const row of rows) { if (!map.has(row.candidate_id)) map.set(row.candidate_id, []); map.get(row.candidate_id).push(row); }
+    return map;
+  };
+  const reqs = groupByCand(reqRows); const files = groupByCand(fileRows); const events = groupByCand(eventRows);
+  const out = { now, settings: S, users: dir, candidates: await Promise.all(visible.map((c) => buildCandidate(c, S, now, names, roles, u,
+    { requests: reqs.get(c.id) || [], files: files.get(c.id) || [], events: events.get(c.id) || [] }, restricted.has(c.id)))) };
   if (can(u, 'admin.all')) {
     const [roleRows, userRows, adminUsers, logins, sessions] = await Promise.all([
       q(db.supabase.from('roles').select('*').order('id')),

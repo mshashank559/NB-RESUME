@@ -997,9 +997,16 @@ document.addEventListener('click', (e) => {
   const pre = e.target.closest('[data-pre]'); if (pre) UI.changeFor = Number(pre.dataset.pre);
 });
 document.addEventListener('change', (e) => { const f = e.target.closest('[data-filter]'); if (f) { F[f.dataset.filter] = f.value; render(); } });
+let qTimer = null, filterTimer = null;
 document.addEventListener('input', (e) => {
-  if (e.target.id === 'q') { Q = e.target.value; render(); return; }
-  const t = e.target.closest('[data-filter-text]'); if (t) { F[t.dataset.filterText] = t.value; F.tp_sr = ''; const pos = t.selectionStart; render(); const n = document.querySelector(`[data-filter-text="${t.dataset.filterText}"]`); if (n) { n.focus(); n.setSelectionRange(pos, pos); } return; }
+  if (e.target.id === 'q') { Q = e.target.value; clearTimeout(qTimer); qTimer = setTimeout(render, 200); return; }
+  const t = e.target.closest('[data-filter-text]'); if (t) {
+    F[t.dataset.filterText] = t.value; F.tp_sr = '';
+    const key = t.dataset.filterText; const pos = t.selectionStart;
+    clearTimeout(filterTimer);
+    filterTimer = setTimeout(() => { render(); const n = document.querySelector(`[data-filter-text="${key}"]`); if (n) { n.focus(); n.setSelectionRange(pos, pos); } }, 200);
+    return;
+  }
   if (e.target.closest('[data-guard]')) dirtyForm = true;
 });
 window.addEventListener('hashchange', () => { dirtyForm = false; render(); });
@@ -1007,11 +1014,15 @@ new MutationObserver(() => bindDrops(root)).observe(root, { childList: true });
 
 // ============ boot & live updates ============
 function canRenderNow() { return true; }
-let inflight = null, again = false;
+let inflight = null, again = false, lastSig = '';
+// `now` ticks every poll; everything else only changes when the data really changes
+const stateSig = (data) => JSON.stringify({ ...data, now: 0 });
 async function refresh() {
   if (inflight) { again = true; return inflight; }
   inflight = (async () => {
-    do { again = false; const data = await api('/api/state'); S = data; offset = data.now - Date.now(); if (ME) render(); } while (again);
+    do { again = false; const data = await api('/api/state');
+      const sig = stateSig(data); const changed = sig !== lastSig; lastSig = sig;
+      S = data; offset = data.now - Date.now(); if (ME && changed) render(); } while (again);
   })().finally(() => { inflight = null; });
   return inflight;
 }
@@ -1030,10 +1041,10 @@ function connect() {
 async function startSession() {
   // me + state in parallel: one round-trip instead of two sequential ones
   const [me, data] = await Promise.all([api('/api/me'), api('/api/state')]);
-  ME = me; S = data; offset = data.now - Date.now(); render(); connect();
+  ME = me; S = data; offset = data.now - Date.now(); lastSig = stateSig(data); render(); connect();
 }
 function showLogin() { modalRoot.innerHTML = ''; renderLogin(root, api, startSession); }
-setInterval(() => { if (ME && S) render(); }, 30000);           // countdowns and 'late by' times tick on
+setInterval(() => { if (ME && S && !document.hidden) render(); }, 30000);           // countdowns and 'late by' times tick on
 document.addEventListener('visibilitychange', () => { if (!document.hidden && ME) refresh().catch(() => {}); });
 (async () => {
   try { await startSession(); }
