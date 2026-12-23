@@ -153,9 +153,11 @@ async function visibleCandidates(u) {
   if (can(u, 'desk.manage')) return all;
   const [reports, internalRows] = await Promise.all([
     q(db.supabase.from('users').select('id').eq('reports_to', u.id)),
-    q(db.supabase.from('requests').select('candidate_id').eq('team', 'internal')),
+    q(db.supabase.from('requests').select('candidate_id').eq('team', 'internal').eq('assignee_id', u.id)),
   ]);
   const team = new Set([u.id, ...reports.map((x) => x.id)]);
+  // Data isolation: an Internal resume team member only sees profiles assigned to them.
+  // Other internal members cannot see the profile, its notes or its files.
   const internal = new Set(internalRows.map((x) => x.candidate_id));
   return all.filter((c) =>
     (u.perms.includes('candidate.create') && team.has(c.created_by)) ||
@@ -459,6 +461,26 @@ function canWork(u, r) {
   return can(u, 'resume.work') && r.assignee_id === u.id;
 }
 
+// Admin / CV Manager only: permanently delete a profile and everything attached to it.
+app.delete('/api/candidates/:id', wrap(async (req) => {
+  const u = req.user;
+  if (!can(u, 'desk.manage') && !can(u, 'admin.all')) fail(403, 'Only Admin or the CV Manager can delete a profile.');
+  const c = await q(db.supabase.from('candidates').select('id, name').eq('id', req.params.id).maybeSingle());
+  if (!c) fail(404, 'Profile not found.');
+  const fileRows = await q(db.supabase.from('files').select('stored').eq('candidate_id', c.id));
+  // children first so foreign keys stay satisfied
+  await q(db.supabase.from('events').delete().eq('candidate_id', c.id));
+  await q(db.supabase.from('files').delete().eq('candidate_id', c.id));
+  await q(db.supabase.from('requests').delete().eq('candidate_id', c.id));
+  await q(db.supabase.from('candidates').delete().eq('id', c.id));
+  try {
+    await db.deleteFiles(fileRows.map((f) => f.stored));
+  } catch (e) {
+    // DB rows are already gone; log orphaned storage objects for Admin to clean up.
+    console.error(`Storage cleanup failed for deleted candidate ${c.id}: ${e.message}`);
+  }
+  return { ok: true };
+}));
 app.post('/api/requests/:id/assign', wrap(async (req) => {
   const u = req.user; need(u, 'desk.manage');
   const r = await loadReq(req.params.id);

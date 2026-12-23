@@ -100,6 +100,8 @@ A role can combine several of these. Each user sees the tabs for every access th
 
 Teams come from the Add user form: an SR sits under a Marketing TL, and a TL sits under a Marketing Manager. A role counts as an SR role if it has SR access, and as a TL role if it has Marketing team lead access, so renamed or new roles work the same way.
 
+Internal resume team members only see the profiles assigned to them; the notes, documents and files of another internal member's profile stay private. Admin and the CV Manager can permanently delete a profile from its **View** box — the candidate, its requests, files and history are removed together.
+
 ## Candidate documents and privacy
 
 The Add candidate form has these fixed document slots (Admin can rename the labels in Settings; access and required flags cannot be changed):

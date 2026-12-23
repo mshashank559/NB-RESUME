@@ -89,4 +89,10 @@ async function downloadFile(stored) {
   return Buffer.from(await data.arrayBuffer());
 }
 
-module.exports = { supabase, init, settings, setSetting, hashPassword, verifyPassword, PERMS, uploadFile, downloadFile };
+async function deleteFiles(storedNames) {
+  if (!storedNames.length) return;
+  const { error } = await supabase.storage.from(BUCKET).remove(storedNames);
+  if (error) throw error;
+}
+
+module.exports = { supabase, init, settings, setSetting, hashPassword, verifyPassword, PERMS, uploadFile, downloadFile, deleteFiles };

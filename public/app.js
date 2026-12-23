@@ -483,7 +483,7 @@ VIEWS['rt-queue'] = () => {
   list.sort((a, b) => (a.due_at || 9e15) - (b.due_at || 9e15));
   return {
     title: 'My queue', sub: 'The 48-hour deadline starts as soon as a task is assigned. Upload the final resume when ready.', kpis: rtKpis(),
-    body: filters(fseg('Assign to', 'rq_scope', ['mine', 'team'], ['Mine', 'Whole team']), fseg('Show', 'rq_show', ['Open', 'Done']), sel('rq_type', 'Request', [['all', 'All'], ['new', 'New lead'], ['change', 'Change']]), periodFilters('rq'))
+    body: filters(...(has('desk.manage') ? [fseg('Assign to', 'rq_scope', ['mine', 'team'], ['Mine', 'Whole team'])] : []), fseg('Show', 'rq_show', ['Open', 'Done']), sel('rq_type', 'Request', [['all', 'All'], ['new', 'New lead'], ['change', 'Change']]), periodFilters('rq'))
       + card('Assigned to us', 'Sorted by time left', table(['Candidate', 'Technology', 'Request', 'Status', 'Time left', ''], list.map((r) => [nm(r.cand.name, 'Internal request'), esc(r.cand.technology) + (r.tech_change ? ' ' + tag('Tech change', '#fff7ed', '#9a3412') : ''), typeTag(r), st(r.state), dueTag(r),
         r.status === 'accepted' && r.assignee_id === ME.id ? btn('Upload resume', 'done', { r: r.id }) : btn('View', 'view', { c: r.cand.id }, 'bs')]), 860)),
   };
@@ -866,7 +866,12 @@ const ACTIONS = {
     const hideSalesName = has('resume.work') && !has('desk.manage') && !has('admin.all');
     const assignSr = has('profile.assign') && c.mm_id === ME.id && teamPeople().srs.length
       ? `<div class="acts" style="margin:12px 0">${btn(c.sr_id ? 'Reassign to SR' : 'Assign to SR', 'assign-sr', { c: c.id }, 'bs')}</div>` : '';
-    modal(esc(c.name), hideSalesName ? esc(c.technology) : `${esc(c.technology)} · added by ${esc(c.created_by_name)} ${ago(c.created_at)}`, `<div class="acts">${c.waiting_marketing ? toneTag('Done · choose marketing team', 'a') : st(c.status)}${c.profile_status ? st(c.profile_status) : ''}${teamLabel(c.current)}${dueTag(c.current)}</div>` + assignSr + candInfo(c, c.current) + (has('admin.all') || has('desk.manage') ? `<div class="kl">History</div>${timeline(c)}` : ''), { wide: true });
+    const del = has('desk.manage') ? `<div class="acts" style="margin:12px 0">${btn('Delete profile', 'delete-candidate', { c: c.id }, 'bs')}</div>` : '';
+    modal(esc(c.name), hideSalesName ? esc(c.technology) : `${esc(c.technology)} · added by ${esc(c.created_by_name)} ${ago(c.created_at)}`, `<div class="acts">${c.waiting_marketing ? toneTag('Done · choose marketing team', 'a') : st(c.status)}${c.profile_status ? st(c.profile_status) : ''}${teamLabel(c.current)}${dueTag(c.current)}</div>` + assignSr + candInfo(c, c.current) + (has('admin.all') || has('desk.manage') ? `<div class="kl">History</div>${timeline(c)}` : '') + del, { wide: true });
+  },
+  'delete-candidate': (d) => {
+    const c = findCand(d.c);
+    modal(`Delete profile: ${esc(c.name)}`, 'This permanently deletes the candidate with all requests, resumes, documents and history.', '<p class="muted">This cannot be undone. Are you sure you want to delete this profile?</p>', { danger: true, submitLabel: 'Delete permanently', onSubmit: async () => { await api(`/api/candidates/${c.id}`, { method: 'DELETE' }); toast('Profile deleted'); } });
   },
   'pick-ext': (d) => { UI.ext = Number(d.c); render(); },
   'assign-profile': async (d) => {
