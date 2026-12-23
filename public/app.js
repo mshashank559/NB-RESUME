@@ -8,6 +8,7 @@ let ME = null, S = null, offset = 0, dirtyForm = false, pending = false, poll = 
 const F = {};   // filter state per view
 const UI = {};  // selections (timeline row, external candidate, etc.)
 let Q = '';     // header search
+let CHATS = [], CHAT_MSGS = [], ACTIVE_CHAT = null, NOTIFS = [], sbClient = null;
 
 async function api(url, { method = 'GET', body, form } = {}) {
   const opts = { method, headers: {}, credentials: 'same-origin' };
@@ -22,7 +23,7 @@ async function api(url, { method = 'GET', body, form } = {}) {
 const now = () => Date.now() + offset;
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const initials = (n) => String(n || '?').split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join('').toUpperCase();
-const av = (n, s = 34) => `<div class="av" style="width:${s}px;height:${s}px;font-size:${Math.round(s * 0.34)}px">${esc(initials(n))}</div>`;
+const av = (n, s = 34, url) => url ? `<img class="av" src="${esc(url)}" alt="" style="width:${s}px;height:${s}px">` : `<div class="av" style="width:${s}px;height:${s}px;font-size:${Math.round(s * 0.34)}px">${esc(initials(n))}</div>`;
 const dur = (ms) => { ms = Math.abs(ms); const m = Math.round(ms / 60000); if (m < 60) return m + ' m'; const h = Math.round(ms / H); if (h < 48) return h + ' h'; return Math.floor(h / 24) + ' d ' + (h % 24) + ' h'; };
 const ago = (t) => (t ? dur(now() - t) + ' ago' : '');
 const when = (t) => (t ? new Date(t).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '-');
@@ -201,8 +202,9 @@ const GROUPS = [
   { perm: 'profile.assign', label: 'Marketing', tabs: [['mm', 'Dashboard'], ['mm-profiles', 'Profiles'], ['mm-escalations', 'Escalations']] },
   { perm: 'profile.assign_sr', label: 'Team lead', tabs: [['tl', 'Dashboard'], ['tl-profiles', 'Profiles'], ['tl-escalations', 'Escalations']] },
   { perm: 'profile.own', label: 'My work', tabs: [['sr', 'My profiles'], ['sr-change', 'Change requests'], ['sr-escalations', 'Escalations']] },
+  { label: 'Chats', tabs: [['chats', 'Chats']] },
 ];
-function myGroups() { return ME && ME.perms.includes('admin.all') ? GROUPS.filter((g) => g.perm === 'admin.all') : GROUPS.filter((g) => has(g.perm)); }
+function myGroups() { return ME ? GROUPS.filter((g) => !g.perm || (ME.perms.includes('admin.all') ? g.perm === 'admin.all' : has(g.perm))) : []; }
 function badge(key) {
   const rs = reqs(); const c = cands();
   const n = {
@@ -210,6 +212,7 @@ function badge(key) {
     'desk-candidates': rs.filter((r) => r.status === 'unassigned').length,
     'desk-external': rs.filter((r) => r.team === 'external' && r.status === 'accepted').length,
     'rt-queue': rs.filter((r) => r.team === 'internal' && r.status === 'accepted' && r.assignee_id === ME.id).length,
+    'chats': NOTIFS.length,
     'mm-profiles': c.filter((x) => x.mm_id === ME.id && !x.sr_id).length,
     'tl-profiles': c.filter((x) => x.tl_id === ME.id && !x.sr_id).length,
     'admin-escalations': openEsc(c).length,
@@ -221,6 +224,11 @@ function badge(key) {
   return n ? `<span class="badge" style="${red ? 'background:#dc2626' : ''}">${n}</span>` : '';
 }
 
+const bellSvg = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>`;
+function notifBell() {
+  return `<div class="notif"><button class="btn bs notif-btn" data-act="notif-read-all" title="Notifications">${bellSvg}${NOTIFS.length ? `<span class="notif-count">${NOTIFS.length}</span>` : ''}</button><div class="notif-pop">${NOTIFS.length ? NOTIFS.map((n) => `<a class="notif-item" href="#/chats" data-chat="${n.chat_id}"><b>${esc(n.actor_name)}</b><span>${esc((n.preview || '').slice(0, 70))}</span></a>`).join('') : '<div class="muted" style="padding:10px">No new notifications</div>'}</div></div>`;
+}
+
 function render() {
   if (!ME) return showLogin();
   const groups = myGroups();
@@ -230,6 +238,8 @@ function render() {
   if (!all.find((t) => t.k === key)) key = all[0].k;
   const v = VIEWS[key]();
   const focus = document.activeElement && document.activeElement.id === 'q' ? document.activeElement.selectionStart : null;
+  const chatFocusId = document.activeElement && ['chat-input', 'chat-search'].includes(document.activeElement.id) ? document.activeElement.id : null;
+  const chatCaret = chatFocusId ? document.activeElement.selectionStart : null;
   const y = scrollY;
   // keep a half-filled form exactly as it is (values, chosen files, cursor) while the rest of the page updates
   const keep = dirtyForm ? root.querySelector('form[data-guard][id]') : null;
@@ -242,8 +252,10 @@ function render() {
       <div class="brand"><img class="mark" src="/assets/logo-color.png" alt="NetBounce Placement LLC"><span class="sep"></span><div><b>Resume Tracker</b><small>RESUME DESK</small></div></div>
       <div class="tools">
         <span class="live" title="Changes from other people appear instantly"><i></i>Live</span>
+        ${notifBell()}
         <label class="search"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input id="q" aria-label="Search" placeholder="Search candidates, technology..." value="${esc(Q)}"></label>
-        <div class="who">${av(ME.name)}<div><b>${esc(ME.name)}</b><small>${esc(ME.role || 'No role')}</small></div></div>
+        <div class="who">${av(ME.name, 34, ME.avatar_url)}<div><b>${esc(ME.name)}</b><small>${esc(ME.role || 'No role')}</small></div></div>
+        <button class="btn bs" data-act="avatar" title="Change profile photo">Photo</button>
         <button class="btn bs" data-act="password">Password</button>
         <button class="btn bs" data-act="logout">Log out</button>
       </div>
@@ -257,6 +269,7 @@ function render() {
   if (keep) { const fresh = root.querySelector('#' + keep.id); if (fresh) { fresh.replaceWith(keep); kept = true; if (ae) { ae.focus(); try { if (caret) ae.setSelectionRange(...caret); } catch {} } } }
   scrollTo(0, y);
   if (focus !== null) { const q = document.getElementById('q'); q.focus(); q.setSelectionRange(focus, focus); }
+  if (chatFocusId) { const el = document.getElementById(chatFocusId); if (el) { el.focus(); try { el.setSelectionRange(chatCaret, chatCaret); } catch {} } }
   if (!kept) { dirtyForm = false; if (v.after) v.after(); }
 }
 
@@ -811,6 +824,111 @@ function candInfo(c, r) {
     <div style="display:block"><span>Documents</span><div class="acts" style="margin-top:6px">${c.files.filter((f) => f.kind === 'doc').map(fileLink).join(' · ') || '-'}</div></div>
     <div style="display:block"><span>Resumes</span><div class="acts" style="margin-top:6px">${c.files.filter((f) => f.kind !== 'doc' && (!r || f.request_id === r.id || f.kind === 'final')).map(fileLink).join(' · ') || '-'}</div></div></div>`;
 }
+// ============ NBChats ============
+function chatMsgHtml(m) {
+  const mine = m.sender_id === ME.id;
+  const sender = m.sender || S.users.find((x) => x.id === m.sender_id) || {};
+  return `<div class="chat-msg ${mine ? 'me' : ''}"><div class="meta">${mine ? 'You' : esc(sender.name || 'User')}</div><div>${esc(m.body)}</div><div class="time">${when(m.created_at)}</div></div>`;
+}
+function chatRow(c) {
+  const p = c.is_group ? null : c.other;
+  const avatar = c.is_group
+    ? `<div class="av" style="width:38px;height:38px;background:#e0e7ff;color:#3730a3;display:flex;align-items:center;justify-content:center;font-weight:700">G</div>`
+    : av(p ? p.name : '?', 38, p && p.avatar_url);
+  const last = c.last_message ? c.last_message.body : 'No messages yet';
+  return `<button class="chat-row ${ACTIVE_CHAT === c.id ? 'on' : ''}" data-act="chat-open" data-id="${c.id}">${avatar}<div class="cm"><b>${esc(c.name)}${c.unread ? ` <span class="tag" style="background:#dc2626;color:#fff">${c.unread}</span>` : ''}</b><span>${esc(last.slice(0, 60))}</span></div></button>`;
+}
+function mentionSuggestions(term) {
+  if (!term) return [];
+  const t = term.toLowerCase();
+  return S.users.filter((u) => u.active && u.id !== ME.id && (u.name + ' ' + u.email).toLowerCase().includes(t)).slice(0, 6);
+}
+function updateMentionDrop() {
+  const compose = document.querySelector('.chat-compose'); if (!compose) return;
+  const drop = compose.querySelector('.mention-drop');
+  const list = mentionSuggestions(UI.mentionTerm);
+  if (!list.length) { if (drop) drop.remove(); return; }
+  const el = drop || document.createElement('div');
+  el.className = 'mention-drop';
+  el.innerHTML = list.map((u) => `<button data-act="mention-pick" data-name="${esc(u.name)}">${esc(u.name)} · ${esc(u.email)}</button>`).join('');
+  if (!drop) compose.appendChild(el);
+}
+function chatConversation() {
+  const c = CHATS.find((x) => x.id === ACTIVE_CHAT);
+  if (!c) return `<div class="chat-main">${empty('Select a chat, or search a name/email on the left to start one.')}</div>`;
+  const head = c.is_group
+    ? `<div class="av" style="width:34px;height:34px;background:#e0e7ff;color:#3730a3;display:flex;align-items:center;justify-content:center;font-weight:700">G</div><div><b>${esc(c.name)}</b><div class="muted" style="font-size:12px">${c.members.length} members</div></div>`
+    : `${av(c.other ? c.other.name : '?', 34, c.other && c.other.avatar_url)}<b>${esc(c.name)}</b>`;
+  return `<div class="chat-main">
+    <div class="chat-head">${head}</div>
+    <div class="chat-msgs" id="chat-msgs">${CHAT_MSGS.map(chatMsgHtml).join('') || empty('No messages yet. Say hello!')}</div>
+    <div class="chat-compose">
+      <input id="chat-input" class="inp" placeholder="Write a message... use @name to mention" value="${esc(UI.chatDraft || '')}" autocomplete="off">
+      ${btn('Send', 'chat-send', {}, 'bp')}
+    </div>
+  </div>`;
+}
+VIEWS.chats = () => {
+  const q = (UI.chatSearch || '').toLowerCase();
+  const results = q ? S.users.filter((u) => u.active && u.id !== ME.id && (u.name + ' ' + u.email).toLowerCase().includes(q)).slice(0, 8) : [];
+  return {
+    title: 'NBChats', sub: 'Direct messages and groups. Mention someone with @name.',
+    kpis: null,
+    action: has('admin.all') ? btn('+ New group', 'chat-group', {}, 'bs') : '',
+    body: `<div class="chat-wrap">
+      <div class="chat-side">
+        <input id="chat-search" class="inp" placeholder="Search name or email..." value="${esc(UI.chatSearch || '')}" autocomplete="off">
+        ${results.length ? `<div class="card" style="padding:8px">${results.map((u) => `<button class="chat-row" data-act="chat-direct" data-user="${u.id}">${av(u.name, 34, u.avatar_url)}<div class="cm"><b>${esc(u.name)}</b><span>${esc(u.email)}</span></div></button>`).join('')}</div>` : ''}
+        <div class="chat-list">${CHATS.map(chatRow).join('') || empty('No chats yet. Search a user above to start.')}</div>
+      </div>
+      ${chatConversation()}
+    </div>`,
+    after: () => { const box = document.getElementById('chat-msgs'); if (box) box.scrollTop = box.scrollHeight; },
+  };
+};
+async function loadChats() {
+  const d = await api('/api/chats');
+  CHATS = d.chats;
+  if (location.hash.replace(/^#\/?/, '') === 'chats') render();
+}
+async function openChat(id) {
+  ACTIVE_CHAT = id; UI.chatDraft = ''; UI.mentionTerm = '';
+  try {
+    const data = await api(`/api/chats/${id}/messages`);
+    CHAT_MSGS = data.messages;
+    await api(`/api/chats/${id}/read`, { method: 'POST' }).catch(() => {});
+    NOTIFS = NOTIFS.filter((n) => n.chat_id !== id);
+    if (location.hash.replace(/^#\/?/, '') !== 'chats') location.hash = '#/chats'; else render();
+  } catch (e) { toast(e.message, true); }
+}
+function connectRealtime() {
+  if (!window.supabase || !S.realtime || !S.realtime.url || !S.realtime.key) return;
+  try {
+    if (sbClient) sbClient.removeAllChannels();
+    sbClient = window.supabase.createClient(S.realtime.url, S.realtime.key, { auth: { persistSession: false, autoRefreshToken: false } });
+    sbClient.channel('nb-chats')
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages' }, (p) => {
+        const m = p.new;
+        if (ME && ACTIVE_CHAT === m.chat_id && location.hash.includes('chats') && !CHAT_MSGS.some((x) => x.id === m.id)) {
+          CHAT_MSGS.push(m);
+          const box = document.getElementById('chat-msgs');
+          if (box) { box.insertAdjacentHTML('beforeend', chatMsgHtml(m)); box.scrollTop = box.scrollHeight; }
+        }
+        loadChats().catch(() => {});
+      })
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'notifications' }, (p) => {
+        if (ME && p.new.user_id === ME.id) {
+          const actor = S.users.find((x) => x.id === p.new.actor_id);
+          toast(`Mention from ${actor ? actor.name : 'someone'}`);
+          refresh().catch(() => {});
+        }
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'chats' }, () => loadChats().catch(() => {}))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'chat_members' }, () => loadChats().catch(() => {}))
+      .subscribe();
+  } catch (e) { console.warn('Realtime unavailable', e); }
+}
+
 const ACTIONS = {
   logout: async () => { await api('/api/logout', { method: 'POST' }).catch(() => {}); ME = null; S = null; if (poll) clearInterval(poll); location.hash = ''; showLogin(); },
   password: () => modal('Change password', '', `<label class="field">Current password<input class="inp" type="password" name="current" required autocomplete="current-password"></label><label class="field">New password<input class="inp" type="password" name="next" minlength="8" required autocomplete="new-password"></label>`, { onSubmit: async (fd) => { await api('/api/me/password', { method: 'POST', body: Object.fromEntries(fd) }); toast('Password changed'); } }),
@@ -874,6 +992,44 @@ const ACTIONS = {
     const c = findCand(d.c);
     modal(`Delete profile: ${esc(c.name)}`, 'This permanently deletes the candidate with all requests, resumes, documents and history.', '<p class="muted">This cannot be undone. Are you sure you want to delete this profile?</p>', { danger: true, submitLabel: 'Delete permanently', onSubmit: async () => { await api(`/api/candidates/${c.id}`, { method: 'DELETE' }); toast('Profile deleted'); } });
   },
+  'chat-open': (d) => openChat(Number(d.id)),
+  'chat-direct': async (d) => {
+    try {
+      const r = await api('/api/chats/direct', { method: 'POST', body: { user_id: Number(d.user) } });
+      UI.chatSearch = '';
+      await loadChats();
+      await openChat(r.chat_id);
+    } catch (e) { toast(e.message, true); }
+  },
+  'chat-group': () => {
+    const people = S.users.filter((u) => u.active && u.id !== ME.id);
+    modal('New group', 'Only Admin can create groups. Pick at least one member.', `<label class="field"><span>Group name <span class="req">*</span></span><input class="inp" name="name" required></label><div class="kl" style="margin:10px 0 6px">Members</div><div class="list">${people.map((u) => `<label class="perm"><input type="checkbox" name="member_ids" value="${u.id}"><div>${av(u.name, 30, u.avatar_url)} <b>${esc(u.name)}</b><small>${esc(u.email)}</small></div></label>`).join('')}</div>`, { onSubmit: async (fd) => { const r = await api('/api/chats/group', { method: 'POST', body: { name: fd.get('name'), member_ids: fd.getAll('member_ids').map(Number) } }); await loadChats(); await openChat(r.chat_id); toast('Group created'); } });
+  },
+  'chat-send': async () => {
+    const input = document.getElementById('chat-input');
+    const body = (input ? input.value : UI.chatDraft || '').trim();
+    if (!body || !ACTIVE_CHAT) return;
+    try {
+      await api(`/api/chats/${ACTIVE_CHAT}/messages`, { method: 'POST', body: { body } });
+      UI.chatDraft = ''; UI.mentionTerm = '';
+      const data = await api(`/api/chats/${ACTIVE_CHAT}/messages`);
+      CHAT_MSGS = data.messages;
+      render();
+    } catch (e) { toast(e.message, true); }
+  },
+  'mention-pick': (d) => {
+    const input = document.getElementById('chat-input');
+    const cur = input ? input.value : UI.chatDraft || '';
+    const idx = cur.lastIndexOf('@');
+    const next = (idx >= 0 ? cur.slice(0, idx) : cur) + '@' + d.name + ' ';
+    UI.chatDraft = next; UI.mentionTerm = '';
+    if (input) { input.value = next; input.focus(); input.setSelectionRange(next.length, next.length); }
+    updateMentionDrop();
+  },
+  avatar: () => {
+    modal('Change profile photo', 'Upload a new avatar image.', `<label class="field"><span>Image <span class="req">*</span></span><input class="inp" type="file" name="avatar" accept="image/*" required></label>`, { submitLabel: 'Upload', onSubmit: async (fd) => { const r = await api('/api/me/avatar', { method: 'POST', form: fd }); ME.avatar_url = r.avatar_url; const me = S.users.find((x) => x.id === ME.id); if (me) me.avatar_url = r.avatar_url; toast('Photo updated'); } });
+  },
+  'notif-read-all': async () => { await api('/api/notifications/read-all', { method: 'POST' }).catch(() => {}); NOTIFS = []; render(); },
   'pick-ext': (d) => { UI.ext = Number(d.c); render(); },
   'assign-profile': async (d) => {
     const s = document.querySelector(`[data-assign-sel="${d.c}"]`);
@@ -1003,8 +1159,21 @@ document.addEventListener('click', (e) => {
   const pre = e.target.closest('[data-pre]'); if (pre) UI.changeFor = Number(pre.dataset.pre);
 });
 document.addEventListener('change', (e) => { const f = e.target.closest('[data-filter]'); if (f) { F[f.dataset.filter] = f.value; render(); } });
-let qTimer = null, filterTimer = null;
+let qTimer = null, filterTimer = null, chatSearchTimer = null;
 document.addEventListener('input', (e) => {
+  if (e.target.id === 'chat-input') {
+    UI.chatDraft = e.target.value;
+    const at = e.target.value.lastIndexOf('@');
+    UI.mentionTerm = at >= 0 ? e.target.value.slice(at + 1).split(' ')[0] : '';
+    updateMentionDrop();
+    return;
+  }
+  if (e.target.id === 'chat-search') {
+    UI.chatSearch = e.target.value;
+    clearTimeout(chatSearchTimer);
+    chatSearchTimer = setTimeout(() => { render(); const el = document.getElementById('chat-search'); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } }, 200);
+    return;
+  }
   if (e.target.id === 'q') { Q = e.target.value; clearTimeout(qTimer); qTimer = setTimeout(render, 200); return; }
   const t = e.target.closest('[data-filter-text]'); if (t) {
     F[t.dataset.filterText] = t.value; F.tp_sr = '';
@@ -1015,7 +1184,11 @@ document.addEventListener('input', (e) => {
   }
   if (e.target.closest('[data-guard]')) dirtyForm = true;
 });
-window.addEventListener('hashchange', () => { dirtyForm = false; render(); });
+window.addEventListener('hashchange', () => { dirtyForm = false; if (location.hash.includes('chats')) loadChats().catch(() => {}); render(); });
+document.addEventListener('click', (e) => {
+  const n = e.target.closest('[data-chat]');
+  if (n) { e.preventDefault(); openChat(Number(n.dataset.chat)); }
+});
 new MutationObserver(() => bindDrops(root)).observe(root, { childList: true });
 
 // ============ boot & live updates ============
@@ -1028,7 +1201,7 @@ async function refresh() {
   inflight = (async () => {
     do { again = false; const data = await api('/api/state');
       const sig = stateSig(data); const changed = sig !== lastSig; lastSig = sig;
-      S = data; offset = data.now - Date.now(); if (ME && changed) render(); } while (again);
+      S = data; NOTIFS = data.notifications || []; offset = data.now - Date.now(); if (ME && changed) render(); } while (again);
   })().finally(() => { inflight = null; });
   return inflight;
 }
@@ -1047,7 +1220,7 @@ function connect() {
 async function startSession() {
   // me + state in parallel: one round-trip instead of two sequential ones
   const [me, data] = await Promise.all([api('/api/me'), api('/api/state')]);
-  ME = me; S = data; offset = data.now - Date.now(); lastSig = stateSig(data); render(); connect();
+  ME = me; S = data; offset = data.now - Date.now(); lastSig = stateSig(data); NOTIFS = data.notifications || []; render(); connect(); connectRealtime(); loadChats().catch(() => {});
 }
 function showLogin() { modalRoot.innerHTML = ''; renderLogin(root, api, startSession); }
 setInterval(() => { if (ME && S && !document.hidden) render(); }, 30000);           // countdowns and 'late by' times tick on

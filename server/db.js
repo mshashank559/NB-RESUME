@@ -95,4 +95,4 @@ async function deleteFiles(storedNames) {
   if (error) throw error;
 }
 
-module.exports = { supabase, init, settings, setSetting, hashPassword, verifyPassword, PERMS, uploadFile, downloadFile, deleteFiles };
+module.exports = { supabase, init, settings, setSetting, hashPassword, verifyPassword, PERMS, uploadFile, downloadFile, deleteFiles, SUPABASE_URL: process.env.SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY: process.env.SUPABASE_PUBLISHABLE_KEY };

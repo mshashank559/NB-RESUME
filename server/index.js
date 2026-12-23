@@ -170,11 +170,11 @@ let dirCache = { at: 0, data: null };
 function invalidateDirectory() { dirCache.data = null; }
 async function directory() {
   if (dirCache.data && Date.now() - dirCache.at < 5000) return dirCache.data;
-  const rows = await q(db.supabase.from('users').select('id, name, reports_to, active, role_id, roles(name, permissions)').order('name'));
-  dirCache = { at: Date.now(), data: rows.map((u) => ({ id: u.id, name: u.name, reports_to: u.reports_to, active: !!u.active, role: u.roles ? u.roles.name : null, perms: u.roles ? parsePerms(u.roles.permissions) : [] })) };
+  const rows = await q(db.supabase.from('users').select('id, name, email, avatar_url, reports_to, active, role_id, roles(name, permissions)').order('name'));
+  dirCache = { at: Date.now(), data: rows.map((u) => ({ id: u.id, name: u.name, email: u.email, avatar_url: u.avatar_url || null, reports_to: u.reports_to, active: !!u.active, role: u.roles ? u.roles.name : null, perms: u.roles ? parsePerms(u.roles.permissions) : [] })) };
   return dirCache.data;
 }
-const publicMe = (u) => ({ id: u.id, name: u.name, email: u.email, role: u.role, perms: u.perms, reports_to: u.reports_to });
+const publicMe = (u) => ({ id: u.id, name: u.name, email: u.email, avatar_url: u.avatar_url || null, role: u.role, perms: u.perms, reports_to: u.reports_to });
 
 // ---------- auth ----------
 app.post('/api/login', wrap(async (req, res) => {
@@ -229,7 +229,7 @@ app.get('/api/state', wrap(async (req) => {
     return map;
   };
   const reqs = groupByCand(reqRows); const files = groupByCand(fileRows); const events = groupByCand(eventRows);
-  const out = { now, settings: S, users: dir, candidates: await Promise.all(visible.map((c) => buildCandidate(c, S, now, names, roles, u,
+  const out = { now, settings: S, users: dir, realtime: { url: db.SUPABASE_URL, key: db.SUPABASE_PUBLISHABLE_KEY }, candidates: await Promise.all(visible.map((c) => buildCandidate(c, S, now, names, roles, u,
     { requests: reqs.get(c.id) || [], files: files.get(c.id) || [], events: events.get(c.id) || [] }, restricted.has(c.id)))) };
   if (can(u, 'admin.all')) {
     const [roleRows, userRows, adminUsers, logins, sessions] = await Promise.all([
@@ -244,6 +244,15 @@ app.get('/api/state', wrap(async (req) => {
     out.logins = logins.map((l) => ({ ...l, name: names[l.user_id] || null }));
     out.online = [...new Set(sessions.map((x) => x.user_id))];
   }
+  // Unread mention notifications for the header bell (hover shows the message preview).
+  const notifRows = await q(db.supabase.from('notifications').select('*').eq('user_id', u.id).is('read_at', null).order('id', { ascending: false }).limit(30));
+  const msgIds = notifRows.map((n) => n.message_id);
+  const msgRows = msgIds.length ? await q(db.supabase.from('messages').select('id, body').in('id', msgIds)) : [];
+  out.notifications = notifRows.map((n) => ({
+    ...n,
+    actor_name: (dir.find((x) => x.id === n.actor_id) || {}).name || 'Someone',
+    preview: (msgRows.find((m) => m.id === n.message_id) || {}).body || '',
+  }));
   return out;
 }));
 
@@ -638,6 +647,142 @@ app.get('/api/files/:id', wrap(async (req, res) => {
   // filename* keeps spaces and non-English characters intact
   res.setHeader('Content-Disposition', `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(f.name)}`);
   return res.send(buffer);
+}));
+
+// ---------- chats (NBChats) ----------
+async function chatMemberIds(chatId) {
+  const rows = await q(db.supabase.from('chat_members').select('user_id').eq('chat_id', chatId));
+  return rows.map((r) => r.user_id);
+}
+async function requireChatMember(u, chatId) {
+  const chat = await q(db.supabase.from('chats').select('*').eq('id', chatId).maybeSingle());
+  if (!chat) fail(404, 'Chat not found.');
+  const members = await chatMemberIds(chatId);
+  if (!members.includes(u.id)) fail(403, 'You are not a member of this chat.');
+  return { chat, members };
+}
+const chatPerson = (x) => (x ? { id: x.id, name: x.name, email: x.email, avatar_url: x.avatar_url || null } : null);
+
+app.get('/api/chats', wrap(async (req) => {
+  const u = req.user;
+  const mine = await q(db.supabase.from('chat_members').select('chat_id').eq('user_id', u.id));
+  const ids = mine.map((r) => r.chat_id);
+  if (!ids.length) return { chats: [] };
+  const [chatRows, memberRows, msgRows, notifRows, dir] = await Promise.all([
+    q(db.supabase.from('chats').select('*').in('id', ids)),
+    q(db.supabase.from('chat_members').select('chat_id, user_id').in('chat_id', ids)),
+    q(db.supabase.from('messages').select('id, chat_id, sender_id, body, created_at').in('chat_id', ids).order('id', { ascending: false }).limit(500)),
+    q(db.supabase.from('notifications').select('chat_id').eq('user_id', u.id).is('read_at', null)),
+    directory(),
+  ]);
+  const chats = chatRows.map((c) => {
+    const members = memberRows.filter((m) => m.chat_id === c.id).map((m) => chatPerson(dir.find((x) => x.id === m.user_id))).filter(Boolean);
+    const other = c.is_group ? null : members.find((m) => m.id !== u.id) || null;
+    const last = msgRows.find((m) => m.chat_id === c.id) || null;
+    return {
+      id: c.id, is_group: c.is_group,
+      name: c.is_group ? c.name : (other ? other.name : 'Chat'),
+      other, members,
+      last_message: last ? { body: last.body, sender_id: last.sender_id, created_at: last.created_at } : null,
+      unread: notifRows.filter((n) => n.chat_id === c.id).length,
+    };
+  });
+  chats.sort((a, b) => ((b.last_message || {}).created_at || 0) - ((a.last_message || {}).created_at || 0));
+  return { chats };
+}));
+
+app.post('/api/chats/direct', wrap(async (req) => {
+  const u = req.user;
+  const otherId = Number(req.body.user_id);
+  if (!otherId || otherId === u.id) fail(400, 'Choose another user.');
+  const other = await q(db.supabase.from('users').select('id').eq('id', otherId).eq('active', true).maybeSingle());
+  if (!other) fail(404, 'User not found.');
+  const [myRows, theirRows] = await Promise.all([
+    q(db.supabase.from('chat_members').select('chat_id').eq('user_id', u.id)),
+    q(db.supabase.from('chat_members').select('chat_id').eq('user_id', otherId)),
+  ]);
+  const common = myRows.map((r) => r.chat_id).filter((id) => theirRows.some((t) => t.chat_id === id));
+  if (common.length) {
+    const existing = await q(db.supabase.from('chats').select('id').in('id', common).eq('is_group', false));
+    for (const c of existing) {
+      if ((await chatMemberIds(c.id)).length === 2) return { chat_id: c.id };
+    }
+  }
+  const chat = await q(db.supabase.from('chats').insert({ is_group: false, created_by: u.id, created_at: Date.now() }).select('id').single());
+  await q(db.supabase.from('chat_members').insert([{ chat_id: chat.id, user_id: u.id }, { chat_id: chat.id, user_id: otherId }]));
+  return { chat_id: chat.id };
+}));
+
+app.post('/api/chats/group', wrap(async (req) => {
+  const u = req.user; need(u, 'admin.all');
+  const name = String(req.body.name || '').trim();
+  const memberIds = [...new Set((req.body.member_ids || []).map(Number).filter((id) => id && id !== u.id))];
+  if (!name) fail(400, 'Give the group a name.');
+  if (!memberIds.length) fail(400, 'Add at least one member.');
+  const chat = await q(db.supabase.from('chats').insert({ is_group: true, name, created_by: u.id, created_at: Date.now() }).select('id').single());
+  await q(db.supabase.from('chat_members').insert([{ chat_id: chat.id, user_id: u.id }, ...memberIds.map((id) => ({ chat_id: chat.id, user_id: id }))]));
+  return { chat_id: chat.id };
+}));
+
+app.get('/api/chats/:id/messages', wrap(async (req) => {
+  const u = req.user;
+  await requireChatMember(u, Number(req.params.id));
+  const [rows, dir] = await Promise.all([
+    q(db.supabase.from('messages').select('*').eq('chat_id', req.params.id).order('id').limit(500)),
+    directory(),
+  ]);
+  const ids = rows.map((m) => m.id);
+  const mentions = ids.length ? await q(db.supabase.from('message_mentions').select('message_id, user_id').in('message_id', ids)) : [];
+  return {
+    messages: rows.map((m) => ({
+      ...m,
+      sender: chatPerson(dir.find((x) => x.id === m.sender_id)),
+      mentions: mentions.filter((x) => x.message_id === m.id).map((x) => x.user_id),
+    })),
+  };
+}));
+
+app.post('/api/chats/:id/messages', wrap(async (req) => {
+  const u = req.user;
+  const { chat } = await requireChatMember(u, Number(req.params.id));
+  const body = String(req.body.body || '').trim();
+  if (!body) fail(400, 'Write a message.');
+  const msg = await q(db.supabase.from('messages').insert({ chat_id: chat.id, sender_id: u.id, body, created_at: Date.now() }).select().single());
+  // @mentions: match active users by their full name, e.g. "@Shivam Barot"
+  const { data: people } = await db.supabase.from('users').select('id, name').eq('active', true);
+  const lower = body.toLowerCase();
+  const mentioned = (people || []).filter((p) => lower.includes('@' + p.name.toLowerCase())).map((p) => p.id).filter((id) => id !== u.id);
+  if (mentioned.length) {
+    await q(db.supabase.from('message_mentions').insert(mentioned.map((id) => ({ message_id: msg.id, user_id: id }))));
+    await q(db.supabase.from('notifications').insert(mentioned.map((id) => ({ user_id: id, chat_id: chat.id, message_id: msg.id, actor_id: u.id, created_at: Date.now() }))));
+  }
+  return { message: msg, mentioned };
+}));
+
+app.post('/api/chats/:id/read', wrap(async (req) => {
+  const u = req.user;
+  await requireChatMember(u, Number(req.params.id));
+  await q(db.supabase.from('notifications').update({ read_at: Date.now() }).eq('user_id', u.id).eq('chat_id', req.params.id).is('read_at', null));
+  return { ok: true };
+}));
+
+app.post('/api/notifications/read-all', wrap(async (req) => {
+  await q(db.supabase.from('notifications').update({ read_at: Date.now() }).eq('user_id', req.user.id).is('read_at', null));
+  return { ok: true };
+}));
+
+app.post('/api/me/avatar', upload.single('avatar'), wrap(async (req) => {
+  const u = req.user;
+  if (!req.file) fail(400, 'Choose an image.');
+  if (!/^image\//.test(req.file.mimetype)) fail(400, 'Only image files are allowed.');
+  const ext = path.extname(req.file.originalname).slice(0, 10) || '.png';
+  const filename = 'u' + u.id + '-' + crypto.randomBytes(8).toString('hex') + ext;
+  const { error } = await db.supabase.storage.from('avatars').upload(filename, req.file.buffer, { contentType: req.file.mimetype, upsert: false });
+  if (error) throw error;
+  const url = `${db.SUPABASE_URL}/storage/v1/object/public/avatars/${filename}`;
+  await q(db.supabase.from('users').update({ avatar_url: url }).eq('id', u.id));
+  invalidateDirectory();
+  return { avatar_url: url };
 }));
 
 // ---------- admin ----------

@@ -221,3 +221,36 @@ tr.click{cursor:pointer}tr.click:hover td{background:#fafbff}
 @media (max-width:960px){.lp{top:auto;left:0;width:auto;height:auto;max-height:70vh;padding:28px 24px;border-radius:28px 28px 0 0;animation-name:slideup}.lp::before{display:none}.lp-h{font-size:34px}.lp-logo{width:220px}.lg-cap{display:none}}
 @keyframes slideup{from{transform:translateY(60px);opacity:0}}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+
+/* ---------- NBChats ---------- */
+.chat-wrap{display:flex;gap:14px;align-items:stretch;min-height:560px}
+.chat-side{width:320px;flex:none;display:flex;flex-direction:column;gap:10px}
+.chat-list{display:flex;flex-direction:column;gap:6px;max-height:430px;overflow:auto}
+.chat-row{display:flex;gap:10px;align-items:center;padding:10px;border:1px solid #e5e7eb;border-radius:12px;background:#fff;cursor:pointer;text-align:left;width:100%}
+.chat-row.on{border-color:#2342ff;background:#f5f7ff}
+.chat-row .cm{flex:1;min-width:0}
+.chat-row .cm b{display:block;font-size:14px}
+.chat-row .cm span{display:block;font-size:12px;color:#64748b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chat-main{flex:1;display:flex;flex-direction:column;border:1px solid #e5e7eb;border-radius:14px;background:#fff;overflow:hidden;min-width:0}
+.chat-head{padding:12px 16px;border-bottom:1px solid #eef1f7;display:flex;align-items:center;gap:10px}
+.chat-msgs{flex:1;overflow:auto;padding:16px;display:flex;flex-direction:column;gap:10px;max-height:440px;background:#f8fafc}
+.chat-msg{max-width:75%;padding:8px 12px;border-radius:12px;background:#eef2ff;font-size:14px}
+.chat-msg.me{align-self:flex-end;background:#2342ff;color:#fff}
+.chat-msg .meta{font-size:11px;opacity:.75;margin-bottom:2px}
+.chat-msg .time{font-size:10px;opacity:.6;margin-top:2px;text-align:right}
+.chat-compose{display:flex;gap:8px;padding:12px;border-top:1px solid #eef1f7;position:relative}
+.chat-compose .inp{flex:1}
+img.av{object-fit:cover;border-radius:50%}
+.notif{position:relative}
+.notif-btn{position:relative;display:flex;align-items:center;justify-content:center}
+.notif-count{position:absolute;top:-6px;right:-6px;background:#dc2626;color:#fff;border-radius:10px;font-size:10px;padding:1px 5px}
+.notif-pop{display:none;position:absolute;right:0;top:38px;width:300px;background:#fff;border:1px solid #e5e7eb;border-radius:12px;box-shadow:0 10px 30px rgba(15,23,42,.12);z-index:50;max-height:320px;overflow:auto}
+.notif:hover .notif-pop{display:block}
+.notif-item{display:block;padding:10px 12px;border-bottom:1px solid #f1f5f9;color:inherit;text-decoration:none}
+.notif-item:hover{background:#f8fafc}
+.notif-item b{display:block;font-size:13px}
+.notif-item span{display:block;font-size:12px;color:#64748b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mention-drop{position:absolute;bottom:64px;left:12px;background:#fff;border:1px solid #e5e7eb;border-radius:10px;box-shadow:0 8px 24px rgba(15,23,42,.12);z-index:40;min-width:220px;max-height:200px;overflow:auto}
+.mention-drop button{display:block;width:100%;text-align:left;padding:8px 12px;border:0;background:#fff;cursor:pointer;font-size:13px}
+.mention-drop button:hover{background:#f1f5f9}
+@media (max-width:900px){.chat-wrap{flex-direction:column}.chat-side{width:100%}}

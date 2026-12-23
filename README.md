@@ -102,6 +102,14 @@ Teams come from the Add user form: an SR sits under a Marketing TL, and a TL sit
 
 Internal resume team members only see the profiles assigned to them; the notes, documents and files of another internal member's profile stay private. Admin and the CV Manager can permanently delete a profile from its **View** box — the candidate, its requests, files and history are removed together.
 
+## NBChats
+
+* Every signed-in user gets a **Chats** tab: direct messages with any user (search by name or email on the left) and, for Admin only, group creation with members.
+* Profile photos can be uploaded from the header **Photo** button; avatars are stored in the public `avatars` Storage bucket and shown in the header and chats.
+* Type `@Full Name` in a message to mention someone: they get an in-app notification (header bell with unread count, hover for the message preview). Click a notification to open that chat.
+* Messages, chats and notifications update instantly over **Supabase Realtime** (tables `chats`, `chat_members`, `messages`, `message_mentions`, `notifications`; see `supabase-chats.sql`).
+* RLS is currently disabled project-wide. Before relying on chat privacy, enable RLS with member-only policies for these tables.
+
 ## Candidate documents and privacy
 
 The Add candidate form has these fixed document slots (Admin can rename the labels in Settings; access and required flags cannot be changed):
