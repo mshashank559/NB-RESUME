@@ -135,7 +135,9 @@ const latestFinal = (c) => [...c.files].reverse().find((f) => f.kind === 'final'
 function resumeHistory(c) {
   const rows = [...c.requests].sort((a, b) => b.id - a.id).map((r) => {
     const f = c.files.find((x) => x.request_id === r.id && x.kind === 'final') || c.files.find((x) => x.request_id === r.id);
-    const timing = r.status === 'done' && r.due_at ? (r.done_at <= r.due_at ? toneTag('On time', 'g') : toneTag('Late', 'a') : '<span class="muted">-</span>');
+    const timing = r.status === 'done' && r.due_at
+      ? (r.done_at <= r.due_at ? toneTag('On time', 'g') : toneTag('Late', 'a'))
+      : '<span class="muted">-</span>';
     return [f && f.version ? tag('v' + f.version) : '<span class="muted">-</span>', r.done_at ? when(r.done_at) : '<span class="muted">Not done</span>',
       r.type === 'change' ? 'Change' : 'New lead',
       esc((r.team === 'external' ? 'External' : 'Internal') + (r.assignee_name ? ' · ' + r.assignee_name : r.team ? ' · Not recorded' : '')),
@@ -288,8 +290,7 @@ VIEWS.desk = () => {
       col(card('Internal vs External', 'Open resumes by team', donut([['Internal', open.filter((r) => r.team === 'internal').length, '#2342ff'], ['External', open.filter((r) => r.team === 'external').length, '#a78bfa']], open.length, 'open') +
         `<div class="stat2"><div><div class="kl">Internal on time</div><div class="v">${ot('internal') ?? '-'}${ot('internal') !== null ? '%' : ''}</div></div><div style="background:#faf5ff"><div class="kl">External on time</div><div class="v">${ot('external') ?? '-'}${ot('external') !== null ? '%' : ''}</div></div></div>`), 'w1'))
       + row(col(card('Needs your action', `${todo.length + waiting.length} items`, (todo.length || waiting.length) ? todo.map((r) => escRow(`${esc(r.cand.name)} · ${r.type === 'change' ? 'change request' : 'new lead'}`, `${esc(r.cand.technology)} · from ${esc(r.raised_by_name)} · ${ago(r.created_at)}`, r.type === 'change' ? 'Change' : 'New lead', btn('Assign', 'assign', { r: r.id }), 'a')).join('') + waiting.map((c) => escRow(`${esc(c.name)} · choose marketing team`, `${esc(c.technology)} · waiting ${dur(c.marketing_wait_ms)} since resume completed`, 'Done', btn('Send to marketing', 'send-marketing', { c: c.id }), 'a')).join('') : empty('All caught up. Nothing to assign.'), '<a class="btn bs" href="#/desk-candidates">View all</a>')),
-        col(card('Escalations', `${escs.length} open`, escs.length ? escs.map((r) => escRow(`${esc(r.cand.name)} · ${r.team === 'external' ? 'External' : 'Internal'}`, `${r.deadline_h} h deadline passed ${dur(now() - r.due_at)} ago${r.esc_level === 'admin' ? ' · also with Admin' : ''}`, 'Escalated', escAction(r))).join('') : empty('No escalations. Everything is on time.'), '<a class="btn bs" href="#/desk-escalations">Open</a>'))),
-      + workloadCard(),
+        col(card('Escalations', `${escs.length} open`, escs.length ? escs.map((r) => escRow(`${esc(r.cand.name)} · ${r.team === 'external' ? 'External' : 'Internal'}`, `${r.deadline_h} h deadline passed ${dur(now() - r.due_at)} ago${r.esc_level === 'admin' ? ' · also with Admin' : ''}`, 'Escalated', escAction(r))).join('') : empty('No escalations. Everything is on time.'), '<a class="btn bs" href="#/desk-escalations">Open</a>'))) + workloadCard(),
   };
 };
 VIEWS['admin-desk'] = () => {
@@ -690,8 +691,7 @@ VIEWS.admin = () => {
   return {
     title: 'Admin overview', sub: 'Everything across sales, the resume desk and marketing.', kpis: adminKpis(),
     body: row(col(card('Flow', 'Candidates added vs resumes done, per week', area(perWeek(c.map((x) => x.created_at), weeks), perWeek(rs.filter((r) => r.done_at).map((r) => r.done_at), weeks), weeks.map(weekLabel), 'Added', 'Done')), 'w2'), col(card('Where they are now', 'All open candidates', donut(where, open.length, 'open')), 'w1'))
-      + row(col(card('All escalations', `${escs.length} open, every level`, escs.length ? escs.join('') : empty('Nothing escalated anywhere.'), '<a class="btn bs" href="#/admin-escalations">Open</a>')), col(card('Team performance', 'All time', table(['Team', 'Done', 'On time', 'Avg time'], teamRows, 460)))),
-      + workloadCard(),
+      + row(col(card('All escalations', `${escs.length} open, every level`, escs.length ? escs.join('') : empty('Nothing escalated anywhere.'), '<a class="btn bs" href="#/admin-escalations">Open</a>')), col(card('Team performance', 'All time', table(['Team', 'Done', 'On time', 'Avg time'], teamRows, 460)))) + workloadCard(),
   };
 };
 function timeline(c) {
