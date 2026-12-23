@@ -3,14 +3,15 @@
 A web app for the resume desk. It tracks each candidate from the moment Sales closes them until a Marketing SR is working on the profile.
 
 * Sales adds a candidate with the Candidate Resume Alteration Template and five document slots. The Resume Checklist, US ID Proof, Indian ID Proof and EAD Proof are required; Other Document is optional.
-* The Manager assigns it to the Internal or External resume team. A fixed 48-hour deadline starts immediately at assignment for both teams; no separate acceptance step is needed.
+* The Manager assigns it to a specific person in the Internal or External resume team (for example "Internal · Ankita" or "External · Pratik"). A fixed 48-hour deadline starts immediately at assignment for both teams; no separate acceptance step is needed. An open request can be reassigned to another person in the same or the other team before it is Done.
 * When the resume is done, the Manager selects the Marketing Manager. If that Manager has exactly one active TL, the profile is automatically assigned to that TL. The Marketing Manager can assign an SR from the profile's **View** screen; if no unique active TL is configured, the profile stays with the Manager for SR assignment. The SR-assignment timer starts at that handoff.
 * A resume that misses its deadline shows as **Escalated**. If it is still open a set number of hours later (24 by default), Admin sees it too.
 * The Marketing Manager gives the profile to a TL or straight to an SR. The TL gives it to an SR.
 * Candidate lists across roles can be filtered by month and an inclusive date range; when both are selected, both filters apply. Admin, Marketing Managers and Marketing TLs can export the currently filtered candidates as XLSX or PDF.
 * SRs (and their TL or manager) raise change requests with the Candidate Resume Alteration Template: candidate name, contact number, technology, technology-change choice, special requirements and the latest resume attachment. These go back to the Manager and follow the same steps.
-* The External team has no login. The Manager records its steps on the **External timeline** tab.
+* The External team has no login. Create a role with the **External resume team** access (for example "External Resume Team") and add External members to it; users whose only access is External resume team cannot sign in. The Manager assigns requests to them by name and records their steps on the **External timeline** tab.
 * Every screen updates live. A click on one screen (a new candidate, an assignment, Done, a change request, a new user) shows on every other open screen in under a second, with no reload. Screens keep updating behind open dialogs and around half-filled forms, without losing what you typed.
+* Every candidate has a **Resume history**: every version (v1, v2, ...) with the date, request type, team, who wrote it, who raised the request, deadline and on-time status, notes, and a link to open that version's file, plus the full event timeline. The Assign dialog for a change request shows this history and pre-selects the person who wrote the latest version.
 * Sales dashboards show a live feed of activity on their own and their direct reports' candidates, including change requests and new resume versions.
 * Escalations are pushed by the server the moment a deadline or limit passes, so nobody has to click anything for a resume to show as Escalated.
 * Escalations tabs: Manager, Admin, Marketing Manager, Marketing TL and SR each have one, showing open and resolved escalations for what they can see. Sales sees escalations of its own candidates on its dashboard.
@@ -87,9 +88,10 @@ Roles are not fixed. Admin can add, rename or remove roles on **Users & roles** 
 | Access | What it unlocks |
 | --- | --- |
 | Admin | Dashboard, all profiles and timelines, add candidates, full resume desk actions, all escalations, users & roles, login activity and settings. Admin can assign requests and profiles, upload completed resumes, send completed candidates to Marketing, raise changes and manage Marketing assignments. |
-| Resume desk | Assign requests, update the External timeline, extend a deadline once, send completed candidates to a Marketing Manager, see escalations |
+| Resume desk | Assign requests to a person (Internal or External), reassign open requests, update the External timeline, extend a deadline once, send completed candidates to a Marketing Manager, see escalations and the workload-by-person card |
 | Sales | Add candidates, see your own and your direct reports' candidates |
-| Internal resume team | Work on assigned requests and upload final resumes |
+| Internal resume team | Work on requests assigned to you (My queue, Mine / Whole team filter) and upload final resumes |
+| External resume team | No login. The Manager assigns requests to this person by name and records the work |
 | Marketing manager | Receive profiles, assign them to an SR from **View**, see escalations for their team (including late resumes headed to them) |
 | Marketing team lead | Receive automatically assigned profiles and give them to SRs, see escalations for their team |
 | SR | Own profiles, raise change requests, see escalations on their change requests |
@@ -110,7 +112,7 @@ The Add candidate form has these fixed document slots (Admin can rename the labe
 | EAD Proof | Yes | Yes |
 | Other Document | No | Yes |
 
-The Resume Checklist and candidate notes are visible to everyone who can see that candidate. Restricted documents are visible only to Admin, the Sales user who added the candidate and their direct Sales lead, and the Marketing Manager assigned to the candidate. The Manager, Resume Team, Marketing TLs and SRs cannot view restricted documents, including by opening a download URL directly.
+The Resume Checklist and candidate notes are visible to everyone who can see that candidate. Restricted documents are visible only to Admin, the Manager / CV Manager, the Sales user who added the candidate and their direct Sales lead, and the Marketing Manager assigned to the candidate. The Internal and External resume team, Marketing TLs and SRs cannot view restricted documents, including by opening a download URL directly.
 
 ## Settings (Admin → Settings)
 

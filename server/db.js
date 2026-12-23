@@ -20,6 +20,7 @@ const PERMS = {
   'desk.manage': 'Resume desk: assign to resume teams, update the External timeline, extend deadlines',
   'candidate.create': 'Sales: add candidates and follow their own team\'s candidates',
   'resume.work': 'Internal resume team: work on assigned requests and upload finished resumes',
+  'resume.external': 'External resume team member: assigned by the Manager; cannot sign in',
   'profile.assign': 'Marketing manager: receive finished profiles and give them to a TL or SR',
   'profile.assign_sr': 'Marketing team lead: give profiles to SRs',
   'profile.own': 'SR: work on own profiles and raise change requests',

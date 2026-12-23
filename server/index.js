@@ -89,7 +89,9 @@ const pick = (files, name) => (files || []).find((f) => f.fieldname === name);
 // ---------- derived state ----------
 function reqState(r, now) { return r.status === 'accepted' && r.due_at && now > r.due_at ? 'escalated' : r.status; }
 async function canSeeRestricted(u, c) {
-  if (can(u, 'admin.all') || (c.mm_id && c.mm_id === u.id)) return true;
+  // One helper for every restricted-document decision (state + file download).
+  if (can(u, 'admin.all') || can(u, 'desk.manage')) return true;
+  if (c.mm_id && c.mm_id === u.id) return true;
   if (!can(u, 'candidate.create')) return false;
   const leader = await q(db.supabase.from('users').select('id').eq('id', c.created_by).eq('reports_to', u.id).maybeSingle());
   return c.created_by === u.id || !!leader;
@@ -112,7 +114,7 @@ async function buildCandidate(c, S, now, names, roles, u) {
   ]);
   const reqs = reqRows.map((r) => {
     const state = reqState(r, now);
-    return { ...r, state, raised_by_name: hideSalesName ? 'Hidden' : displayName(r.raised_by), mm_name: displayName(r.mm_id),
+    return { ...r, state, raised_by_name: hideSalesName ? 'Hidden' : displayName(r.raised_by), mm_name: displayName(r.mm_id), assignee_name: displayName(r.assignee_id),
       esc_level: state === 'escalated' ? (now > r.due_at + S.admin_after_h * H ? 'admin' : 'manager') : null };
   });
   const cur = reqs[reqs.length - 1] || null;
@@ -165,8 +167,13 @@ const publicMe = (u) => ({ id: u.id, name: u.name, email: u.email, role: u.role,
 // ---------- auth ----------
 app.post('/api/login', wrap(async (req, res) => {
   const email = String(req.body.email || '').trim().toLowerCase();
-  const u = await q(db.supabase.from('users').select('*').ilike('email', email).maybeSingle());
-  const ok = u && u.active && db.verifyPassword(String(req.body.password || ''), u.pass);
+  const u = await q(db.supabase.from('users').select('*, roles(name, permissions)').ilike('email', email).maybeSingle());
+  const perms = u && u.roles ? parsePerms(u.roles.permissions) : [];
+  // External team members are recorded by the Manager; they never sign in.
+  const externalOnly = !!u && perms.length > 0 && perms.every((p) => p === 'resume.external');
+  const passwordOk = u && u.active && db.verifyPassword(String(req.body.password || ''), u.pass);
+  if (externalOnly && passwordOk) fail(403, "External team members don't sign in. The Manager records your work.");
+  const ok = passwordOk && !externalOnly;
   const agent = String(req.headers['user-agent'] || '').slice(0, 300);
   const loginRow = await q(db.supabase.from('logins').insert({
     user_id: u ? u.id : null, email, success: ok ? 1 : 0,
@@ -420,21 +427,40 @@ async function loadReq(id) {
   if (!r) fail(404, 'Request not found.');
   return r;
 }
-function canWork(u, r) { return r.team === 'external' ? can(u, 'desk.manage') : can(u, 'resume.work') || can(u, 'desk.manage'); }
+function canWork(u, r) {
+  // Manager/Admin can record External work and upload any resume.
+  if (can(u, 'desk.manage')) return true;
+  // Internal uploads: only the person this request is assigned to.
+  return can(u, 'resume.work') && r.assignee_id === u.id;
+}
 
 app.post('/api/requests/:id/assign', wrap(async (req) => {
   const u = req.user; need(u, 'desk.manage');
   const r = await loadReq(req.params.id);
-  if (r.status !== 'unassigned') fail(400, 'This request is already assigned.');
+  if (r.status === 'done') fail(400, 'This request is already done.');
   const team = req.body.team;
   if (!['internal', 'external'].includes(team)) fail(400, 'Choose Internal or External.');
+  const assigneeId = Number(req.body.assignee_id);
+  if (!assigneeId) fail(400, 'Choose a team member.');
+  const person = await q(db.supabase.from('users').select('id, name, active, roles(name, permissions)').eq('id', assigneeId).maybeSingle());
+  if (!person || !person.active) fail(400, 'Choose an active team member.');
+  const perms = person.roles ? parsePerms(person.roles.permissions) : [];
+  if (team === 'internal' && !perms.includes('resume.work')) fail(400, 'Internal assignments need a user with Resume team access.');
+  if (team === 'external' && !perms.includes('resume.external')) fail(400, 'External assignments need a user with the External resume team permission.');
   const now = Date.now();
-  await q(db.supabase.from('requests').update({
-    team, status: 'accepted', assigned_by: u.id, assigned_at: now,
-    deadline_h: RESUME_DEADLINE_H, accepted_at: now, due_at: now + RESUME_DEADLINE_H * H,
-    mm_id: r.type === 'change' ? r.mm_id : null,
-  }).eq('id', r.id));
-  await log(r.candidate_id, r.id, u.id, 'Sent', `${team === 'internal' ? 'Internal' : 'External'} team`);
+  const label = `${team === 'internal' ? 'Internal' : 'External'} · ${person.name}`;
+  if (r.status === 'unassigned') {
+    await q(db.supabase.from('requests').update({
+      team, assignee_id: person.id, status: 'accepted', assigned_by: u.id, assigned_at: now,
+      deadline_h: RESUME_DEADLINE_H, accepted_at: now, due_at: now + RESUME_DEADLINE_H * H,
+      mm_id: r.type === 'change' ? r.mm_id : null,
+    }).eq('id', r.id));
+    await log(r.candidate_id, r.id, u.id, 'Sent', label);
+  } else {
+    // Reassign an open request to another person; the deadline is not restarted.
+    await q(db.supabase.from('requests').update({ team, assignee_id: person.id }).eq('id', r.id));
+    await log(r.candidate_id, r.id, u.id, 'Reassigned', label);
+  }
   return { ok: true };
 }));
 app.post('/api/requests/:id/done', upload.single('resume'), wrap(async (req) => {
@@ -539,14 +565,32 @@ app.post('/api/candidates/:id/change', upload.single('resume'), wrap(async (req)
 }));
 
 // ---------- files ----------
+const INLINE_TYPES = {
+  pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg',
+  gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml', txt: 'text/plain',
+};
 app.get('/api/files/:id', wrap(async (req, res) => {
   const f = await q(db.supabase.from('files').select('*').eq('id', req.params.id).maybeSingle());
-  if (!f) return res.status(404).send('Not found');
+  if (!f) return res.status(404).send('This file is missing. Ask the uploader to upload it again.');
   const c = await q(db.supabase.from('candidates').select('*').eq('id', f.candidate_id).maybeSingle());
   const visible = c && (await visibleCandidates(req.user)).some((candidate) => candidate.id === f.candidate_id);
-  if (!visible || (isRestrictedDocument(f, db.settings()) && !(await canSeeRestricted(req.user, c)))) return res.status(403).send('Not allowed');
-  const buffer = await db.downloadFile(f.stored);
-  return res.attachment(f.name).send(buffer);
+  if (!visible || (isRestrictedDocument(f, db.settings()) && !(await canSeeRestricted(req.user, c)))) {
+    return res.status(403).send("You don't have access to this document.");
+  }
+  let buffer;
+  try {
+    buffer = await db.downloadFile(f.stored);
+  } catch (e) {
+    // Keep the database row: Admin can ask the uploader to upload it again.
+    console.error(`Missing stored file "${f.stored}" for files.id ${f.id} (candidate ${f.candidate_id})`);
+    return res.status(404).send('This file is missing. Ask the uploader to upload it again.');
+  }
+  const ext = String(f.name || '').split('.').pop().toLowerCase();
+  const inline = Boolean(INLINE_TYPES[ext]);
+  res.setHeader('Content-Type', INLINE_TYPES[ext] || 'application/octet-stream');
+  // filename* keeps spaces and non-English characters intact
+  res.setHeader('Content-Disposition', `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(f.name)}`);
+  return res.send(buffer);
 }));
 
 // ---------- admin ----------
