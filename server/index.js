@@ -244,15 +244,25 @@ app.get('/api/state', wrap(async (req) => {
     out.logins = logins.map((l) => ({ ...l, name: names[l.user_id] || null }));
     out.online = [...new Set(sessions.map((x) => x.user_id))];
   }
-  // Unread mention notifications for the header bell (hover shows the message preview).
+  // Unread chat notifications for the header bell (hover shows the message preview).
   const notifRows = await q(db.supabase.from('notifications').select('*').eq('user_id', u.id).is('read_at', null).order('id', { ascending: false }).limit(30));
-  const msgIds = notifRows.map((n) => n.message_id);
-  const msgRows = msgIds.length ? await q(db.supabase.from('messages').select('id, body').in('id', msgIds)) : [];
-  out.notifications = notifRows.map((n) => ({
-    ...n,
-    actor_name: (dir.find((x) => x.id === n.actor_id) || {}).name || 'Someone',
-    preview: (msgRows.find((m) => m.id === n.message_id) || {}).body || '',
-  }));
+  const msgIds = [...new Set(notifRows.map((n) => n.message_id).filter(Boolean))];
+  const chatIds = [...new Set(notifRows.map((n) => n.chat_id).filter(Boolean))];
+  const [msgRows, chatRows] = await Promise.all([
+    msgIds.length ? q(db.supabase.from('messages').select('id, body').in('id', msgIds)) : [],
+    chatIds.length ? q(db.supabase.from('chats').select('id, name').in('id', chatIds)) : [],
+  ]);
+  const chatNames = new Map(chatRows.map((c) => [c.id, c.name]));
+  out.notifications = notifRows.map((n) => {
+    const msg = msgRows.find((m) => m.id === n.message_id);
+    const groupAdd = msg && typeof msg.body === 'string' && msg.body.startsWith('Group created by ');
+    return {
+      ...n,
+      actor_name: (dir.find((x) => x.id === n.actor_id) || {}).name || 'Someone',
+      chat_name: chatNames.get(n.chat_id) || null,
+      preview: groupAdd ? `You were added to group ${chatNames.get(n.chat_id) || 'the group'}` : (msg && msg.body) || '',
+    };
+  });
   return out;
 }));
 
@@ -725,6 +735,12 @@ app.post('/api/chats/group', wrap(async (req) => {
   const permission = ['all', 'admins', 'custom'].includes(req.body.message_permission) ? req.body.message_permission : 'all';
   const chat = await q(db.supabase.from('chats').insert({ is_group: true, name, message_permission: permission, created_by: u.id, created_at: Date.now() }).select('id').single());
   await q(db.supabase.from('chat_members').insert([{ chat_id: chat.id, user_id: u.id }, ...memberIds.map((id) => ({ chat_id: chat.id, user_id: id }))]));
+  const systemMessage = await q(db.supabase.from('messages').insert({
+    chat_id: chat.id, sender_id: u.id, body: `Group created by ${u.name}`, created_at: Date.now(),
+  }).select().single());
+  await q(db.supabase.from('notifications').insert(memberIds.map((id) => ({
+    user_id: id, chat_id: chat.id, message_id: systemMessage.id, actor_id: u.id, created_at: Date.now(),
+  }))));
   return { chat_id: chat.id };
 }));
 
@@ -754,7 +770,7 @@ app.get('/api/chats/:id/messages', wrap(async (req) => {
 
 app.post('/api/chats/:id/messages', wrap(async (req) => {
   const u = req.user;
-  const { chat } = await requireChatMember(u, Number(req.params.id));
+  const { chat, members } = await requireChatMember(u, Number(req.params.id));
   if (chat.is_group) {
     if (chat.message_permission === 'admins' && !can(u, 'admin.all') && !can(u, 'desk.manage')) {
       fail(403, 'Only Admin and Manager can send messages in this group.');
@@ -773,7 +789,12 @@ app.post('/api/chats/:id/messages', wrap(async (req) => {
   const mentioned = (people || []).filter((p) => lower.includes('@' + p.name.toLowerCase())).map((p) => p.id).filter((id) => id !== u.id);
   if (mentioned.length) {
     await q(db.supabase.from('message_mentions').insert(mentioned.map((id) => ({ message_id: msg.id, user_id: id }))));
-    await q(db.supabase.from('notifications').insert(mentioned.map((id) => ({ user_id: id, chat_id: chat.id, message_id: msg.id, actor_id: u.id, created_at: Date.now() }))));
+  }
+  const recipients = members.filter((id) => id !== u.id);
+  if (recipients.length) {
+    await q(db.supabase.from('notifications').insert(recipients.map((id) => ({
+      user_id: id, chat_id: chat.id, message_id: msg.id, actor_id: u.id, created_at: Date.now(),
+    }))));
   }
   return { message: msg, mentioned };
 }));

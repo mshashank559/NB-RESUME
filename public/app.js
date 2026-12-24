@@ -9,6 +9,7 @@ const F = {};   // filter state per view
 const UI = {};  // selections (timeline row, external candidate, etc.)
 let Q = '';     // header search
 let CHATS = [], CHAT_MSGS = [], ACTIVE_CHAT = null, NOTIFS = [], sbClient = null, chatChannel = null;
+let chatsSig = null, knownNotificationIds = new Set(), notificationsReady = false;
 const TYPING = new Map();
 let typingTimer = null, typingActive = false;
 
@@ -33,6 +34,40 @@ const day = (t) => new Date(t).toLocaleDateString('en-IN', { weekday: 'short' })
 const has = (p) => ME && (ME.perms.includes('admin.all') || ME.perms.includes(p));
 const user = (id) => (S.users || []).find((u) => u.id === id);
 const toast = (msg, bad) => { const t = document.createElement('div'); t.className = 'tst' + (bad ? ' bad' : ''); t.textContent = msg; document.getElementById('toast').append(t); setTimeout(() => t.remove(), 3500); };
+let notificationAudio = null;
+function unlockNotificationAudio() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    if (!notificationAudio) notificationAudio = new AudioCtx();
+    if (notificationAudio.state === 'suspended') notificationAudio.resume().catch(() => {});
+  } catch {}
+}
+function playNotificationSound() {
+  try {
+    unlockNotificationAudio();
+    if (!notificationAudio || notificationAudio.state !== 'running') return;
+    const t = notificationAudio.currentTime;
+    const oscillator = notificationAudio.createOscillator();
+    const gain = notificationAudio.createGain();
+    oscillator.type = 'sine';
+    oscillator.frequency.setValueAtTime(660, t);
+    oscillator.frequency.setValueAtTime(880, t + 0.12);
+    gain.gain.setValueAtTime(0.0001, t);
+    gain.gain.exponentialRampToValueAtTime(0.2, t + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.35);
+    oscillator.connect(gain); gain.connect(notificationAudio.destination);
+    oscillator.start(t); oscillator.stop(t + 0.36);
+  } catch {}
+}
+function notificationText(n) {
+  const preview = String(n.preview || '');
+  if (preview.startsWith('You were added to group ')) return preview;
+  const actor = n.actor_name || 'Someone';
+  const mention = ME && preview.toLowerCase().includes(`@${ME.name.toLowerCase()}`);
+  const detail = preview ? `: ${preview.slice(0, 60)}` : '';
+  return `${mention ? 'Mention' : 'New message'} from ${actor}${detail}`;
+}
 
 // ============ ui atoms ============
 const C = {
@@ -1011,8 +1046,10 @@ VIEWS.chats = () => {
 };
 async function loadChats() {
   const d = await api('/api/chats');
-  CHATS = d.chats;
-  if (location.hash.replace(/^#\/?/, '') === 'chats') render();
+  const sig = JSON.stringify(d.chats);
+  const changed = sig !== chatsSig;
+  chatsSig = sig; CHATS = d.chats;
+  if (changed && location.hash.replace(/^#\/?/, '') === 'chats') render();
 }
 async function openChat(id) {
   stopTyping(); clearTypingUsers();
@@ -1059,12 +1096,8 @@ function connectRealtime() {
         }
         loadChats().catch(() => {});
       })
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'notifications' }, (p) => {
-        if (ME && p.new.user_id === ME.id) {
-          const actor = S.users.find((x) => x.id === p.new.actor_id);
-          toast(`Mention from ${actor ? actor.name : 'someone'}`);
-          refresh().catch(() => {});
-        }
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'notifications' }, () => {
+        if (ME) refresh().catch(() => {});
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'chats' }, () => loadChats().catch(() => {}))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'chat_members' }, () => loadChats().catch(() => {}))
@@ -1075,7 +1108,7 @@ function connectRealtime() {
 }
 
 const ACTIONS = {
-  logout: async () => { await api('/api/logout', { method: 'POST' }).catch(() => {}); stopTyping(); clearTypingUsers(); ME = null; S = null; if (poll) clearInterval(poll); location.hash = ''; showLogin(); },
+  logout: async () => { await api('/api/logout', { method: 'POST' }).catch(() => {}); stopTyping(); clearTypingUsers(); ME = null; S = null; notificationsReady = false; knownNotificationIds = new Set(); chatsSig = null; if (poll) clearInterval(poll); location.hash = ''; showLogin(); },
   password: () => modal('Change password', '', `<label class="field">Current password<input class="inp" type="password" name="current" required autocomplete="current-password"></label><label class="field">New password<input class="inp" type="password" name="next" minlength="8" required autocomplete="new-password"></label>`, { onSubmit: async (fd) => { await api('/api/me/password', { method: 'POST', body: Object.fromEntries(fd) }); toast('Password changed'); } }),
   assign: (d) => {
     const r = findReq(d.r); const c = r.cand;
@@ -1336,6 +1369,8 @@ document.addEventListener('click', (e) => {
   const pre = e.target.closest('[data-pre]'); if (pre) UI.changeFor = Number(pre.dataset.pre);
 });
 document.addEventListener('focusout', (e) => { if (e.target.id === 'chat-input') stopTyping(); });
+document.addEventListener('pointerdown', unlockNotificationAudio);
+document.addEventListener('keydown', unlockNotificationAudio);
 window.addEventListener('pagehide', stopTyping);
 document.addEventListener('change', (e) => { const f = e.target.closest('[data-filter]'); if (f) { F[f.dataset.filter] = f.value; render(); } });
 let qTimer = null, filterTimer = null, chatSearchTimer = null;
@@ -1381,7 +1416,12 @@ async function refresh() {
   inflight = (async () => {
     do { again = false; const data = await api('/api/state');
       const sig = stateSig(data); const changed = sig !== lastSig; lastSig = sig;
-      S = data; NOTIFS = data.notifications || []; offset = data.now - Date.now(); if (ME && changed) render(); } while (again);
+      const incoming = data.notifications || [];
+      const fresh = notificationsReady ? incoming.filter((n) => !knownNotificationIds.has(n.id)) : [];
+      incoming.forEach((n) => knownNotificationIds.add(n.id));
+      S = data; NOTIFS = incoming; offset = data.now - Date.now(); if (ME && changed) render();
+      if (ME && fresh.length) { toast(notificationText(fresh[0])); playNotificationSound(); }
+    } while (again);
   })().finally(() => { inflight = null; });
   return inflight;
 }
@@ -1395,18 +1435,29 @@ function notifyPending() {
 function connect() {
   if (poll) clearInterval(poll);
   // Live updates via polling (serverless hosts have no persistent connections).
-  poll = setInterval(() => { if (ME) refresh().catch(() => {}); }, 5000);
+  poll = setInterval(() => {
+    if (!ME) return;
+    refresh().catch(() => {});
+    if (location.hash.includes('chats')) loadChats().catch(() => {});
+  }, 5000);
 }
 async function startSession() {
   // Check sign-in first: a logged-out visitor should not fire a doomed /api/state request.
   const me = await api('/api/me').catch(() => null);
-  if (!me) { ME = null; showLogin(); return; }
+  if (!me) { ME = null; notificationsReady = false; knownNotificationIds = new Set(); showLogin(); return; }
   const data = await api('/api/state');
-  ME = me; S = data; offset = data.now - Date.now(); lastSig = stateSig(data); NOTIFS = data.notifications || []; render(); connect(); connectRealtime(); loadChats().catch(() => {});
+  ME = me; S = data; offset = data.now - Date.now(); lastSig = stateSig(data); NOTIFS = data.notifications || [];
+  knownNotificationIds = new Set(NOTIFS.map((n) => n.id)); notificationsReady = true; chatsSig = null;
+  render(); connect(); connectRealtime(); loadChats().catch(() => {});
 }
 function showLogin() { modalRoot.innerHTML = ''; renderLogin(root, api, startSession); }
 setInterval(() => { if (ME && S && !document.hidden) render(); }, 30000);           // countdowns and 'late by' times tick on
-document.addEventListener('visibilitychange', () => { if (!document.hidden && ME) refresh().catch(() => {}); });
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && ME) {
+    refresh().catch(() => {});
+    if (location.hash.includes('chats')) loadChats().catch(() => {});
+  }
+});
 (async () => {
   try { await startSession(); }
   catch { showLogin(); }
