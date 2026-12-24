@@ -670,17 +670,20 @@ app.get('/api/chats', wrap(async (req) => {
   if (!ids.length) return { chats: [] };
   const [chatRows, memberRows, msgRows, notifRows, dir] = await Promise.all([
     q(db.supabase.from('chats').select('*').in('id', ids)),
-    q(db.supabase.from('chat_members').select('chat_id, user_id').in('chat_id', ids)),
+    q(db.supabase.from('chat_members').select('chat_id, user_id, can_post').in('chat_id', ids)),
     q(db.supabase.from('messages').select('id, chat_id, sender_id, body, created_at').in('chat_id', ids).order('id', { ascending: false }).limit(500)),
     q(db.supabase.from('notifications').select('chat_id').eq('user_id', u.id).is('read_at', null)),
     directory(),
   ]);
   const chats = chatRows.map((c) => {
-    const members = memberRows.filter((m) => m.chat_id === c.id).map((m) => chatPerson(dir.find((x) => x.id === m.user_id))).filter(Boolean);
+    const members = memberRows.filter((m) => m.chat_id === c.id).map((m) => {
+      const p = chatPerson(dir.find((x) => x.id === m.user_id));
+      return p ? { ...p, can_post: m.can_post !== false } : null;
+    }).filter(Boolean);
     const other = c.is_group ? null : members.find((m) => m.id !== u.id) || null;
     const last = msgRows.find((m) => m.chat_id === c.id) || null;
     return {
-      id: c.id, is_group: c.is_group,
+      id: c.id, is_group: c.is_group, message_permission: c.message_permission || 'all',
       name: c.is_group ? c.name : (other ? other.name : 'Chat'),
       other, members,
       last_message: last ? { body: last.body, sender_id: last.sender_id, created_at: last.created_at } : null,
@@ -719,7 +722,8 @@ app.post('/api/chats/group', wrap(async (req) => {
   const memberIds = [...new Set((req.body.member_ids || []).map(Number).filter((id) => id && id !== u.id))];
   if (!name) fail(400, 'Give the group a name.');
   if (!memberIds.length) fail(400, 'Add at least one member.');
-  const chat = await q(db.supabase.from('chats').insert({ is_group: true, name, created_by: u.id, created_at: Date.now() }).select('id').single());
+  const permission = ['all', 'admins', 'custom'].includes(req.body.message_permission) ? req.body.message_permission : 'all';
+  const chat = await q(db.supabase.from('chats').insert({ is_group: true, name, message_permission: permission, created_by: u.id, created_at: Date.now() }).select('id').single());
   await q(db.supabase.from('chat_members').insert([{ chat_id: chat.id, user_id: u.id }, ...memberIds.map((id) => ({ chat_id: chat.id, user_id: id }))]));
   return { chat_id: chat.id };
 }));
@@ -732,12 +736,18 @@ app.get('/api/chats/:id/messages', wrap(async (req) => {
     directory(),
   ]);
   const ids = rows.map((m) => m.id);
-  const mentions = ids.length ? await q(db.supabase.from('message_mentions').select('message_id, user_id').in('message_id', ids)) : [];
+  const [mentions, reactions, reads] = await Promise.all([
+    ids.length ? q(db.supabase.from('message_mentions').select('message_id, user_id').in('message_id', ids)) : [],
+    ids.length ? q(db.supabase.from('message_reactions').select('message_id, user_id, emoji').in('message_id', ids)) : [],
+    ids.length ? q(db.supabase.from('message_reads').select('message_id, user_id').in('message_id', ids)) : [],
+  ]);
   return {
     messages: rows.map((m) => ({
       ...m,
       sender: chatPerson(dir.find((x) => x.id === m.sender_id)),
       mentions: mentions.filter((x) => x.message_id === m.id).map((x) => x.user_id),
+      reactions: reactions.filter((x) => x.message_id === m.id).map((x) => ({ user_id: x.user_id, emoji: x.emoji })),
+      read_by: reads.filter((x) => x.message_id === m.id).map((x) => x.user_id),
     })),
   };
 }));
@@ -745,6 +755,15 @@ app.get('/api/chats/:id/messages', wrap(async (req) => {
 app.post('/api/chats/:id/messages', wrap(async (req) => {
   const u = req.user;
   const { chat } = await requireChatMember(u, Number(req.params.id));
+  if (chat.is_group) {
+    if (chat.message_permission === 'admins' && !can(u, 'admin.all') && !can(u, 'desk.manage')) {
+      fail(403, 'Only Admin and Manager can send messages in this group.');
+    }
+    if (chat.message_permission === 'custom') {
+      const me = await q(db.supabase.from('chat_members').select('can_post').eq('chat_id', chat.id).eq('user_id', u.id).maybeSingle());
+      if (!me || !me.can_post) fail(403, 'You do not have permission to send messages in this group.');
+    }
+  }
   const body = String(req.body.body || '').trim();
   if (!body) fail(400, 'Write a message.');
   const msg = await q(db.supabase.from('messages').insert({ chat_id: chat.id, sender_id: u.id, body, created_at: Date.now() }).select().single());
@@ -763,6 +782,62 @@ app.post('/api/chats/:id/read', wrap(async (req) => {
   const u = req.user;
   await requireChatMember(u, Number(req.params.id));
   await q(db.supabase.from('notifications').update({ read_at: Date.now() }).eq('user_id', u.id).eq('chat_id', req.params.id).is('read_at', null));
+  // WhatsApp-style seen receipts: mark every message not sent by me as read by this user.
+  const msgs = await q(db.supabase.from('messages').select('id').eq('chat_id', req.params.id).neq('sender_id', u.id));
+  if (msgs.length) {
+    await q(db.supabase.from('message_reads').upsert(
+      msgs.map((m) => ({ message_id: m.id, user_id: u.id, read_at: Date.now() })),
+      { onConflict: 'message_id,user_id', ignoreDuplicates: true },
+    ));
+  }
+  return { ok: true };
+}));
+
+app.post('/api/messages/:id/reactions', wrap(async (req) => {
+  const u = req.user;
+  const msg = await q(db.supabase.from('messages').select('id, chat_id').eq('id', req.params.id).maybeSingle());
+  if (!msg) fail(404, 'Message not found.');
+  await requireChatMember(u, msg.chat_id);
+  const emoji = String(req.body.emoji || '').slice(0, 8);
+  if (!emoji) fail(400, 'Choose an emoji.');
+  const existing = await q(db.supabase.from('message_reactions').select('message_id').eq('message_id', msg.id).eq('user_id', u.id).eq('emoji', emoji).maybeSingle());
+  if (existing) {
+    await q(db.supabase.from('message_reactions').delete().eq('message_id', msg.id).eq('user_id', u.id).eq('emoji', emoji));
+  } else {
+    await q(db.supabase.from('message_reactions').insert({ message_id: msg.id, user_id: u.id, emoji }));
+  }
+  const reactions = await q(db.supabase.from('message_reactions').select('user_id, emoji').eq('message_id', msg.id));
+  return { reactions };
+}));
+
+// Admin only: edit group name / posting permission / members, or delete the group.
+app.put('/api/chats/:id', wrap(async (req) => {
+  const u = req.user; need(u, 'admin.all');
+  const chat = await q(db.supabase.from('chats').select('*').eq('id', req.params.id).maybeSingle());
+  if (!chat) fail(404, 'Chat not found.');
+  if (!chat.is_group) fail(400, 'Only groups can be edited.');
+  const name = String(req.body.name || '').trim() || chat.name;
+  const permission = ['all', 'admins', 'custom'].includes(req.body.message_permission) ? req.body.message_permission : (chat.message_permission || 'all');
+  await q(db.supabase.from('chats').update({ name, message_permission: permission }).eq('id', chat.id));
+  if (Array.isArray(req.body.member_ids)) {
+    const ids = [...new Set(req.body.member_ids.map(Number).filter(Boolean))];
+    if (!ids.length) fail(400, 'Add at least one member.');
+    const canPost = req.body.can_post || {};
+    await q(db.supabase.from('chat_members').delete().eq('chat_id', chat.id));
+    await q(db.supabase.from('chat_members').insert(ids.map((id) => ({
+      chat_id: chat.id, user_id: id, can_post: permission === 'custom' ? canPost[String(id)] !== false : true,
+    }))));
+  }
+  return { ok: true };
+}));
+
+app.delete('/api/chats/:id', wrap(async (req) => {
+  const u = req.user; need(u, 'admin.all');
+  const chat = await q(db.supabase.from('chats').select('id, is_group').eq('id', req.params.id).maybeSingle());
+  if (!chat) fail(404, 'Chat not found.');
+  if (!chat.is_group) fail(400, 'Use the user list to start a different direct chat; direct chats cannot be deleted here.');
+  // cascades: members, messages, mentions, reactions, reads and notifications
+  await q(db.supabase.from('chats').delete().eq('id', chat.id));
   return { ok: true };
 }));
 

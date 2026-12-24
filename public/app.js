@@ -8,7 +8,9 @@ let ME = null, S = null, offset = 0, dirtyForm = false, pending = false, poll = 
 const F = {};   // filter state per view
 const UI = {};  // selections (timeline row, external candidate, etc.)
 let Q = '';     // header search
-let CHATS = [], CHAT_MSGS = [], ACTIVE_CHAT = null, NOTIFS = [], sbClient = null;
+let CHATS = [], CHAT_MSGS = [], ACTIVE_CHAT = null, NOTIFS = [], sbClient = null, chatChannel = null;
+const TYPING = new Map();
+let typingTimer = null, typingActive = false;
 
 async function api(url, { method = 'GET', body, form } = {}) {
   const opts = { method, headers: {}, credentials: 'same-origin' };
@@ -17,7 +19,7 @@ async function api(url, { method = 'GET', body, form } = {}) {
   const res = await fetch(url, opts);
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && url !== '/api/login' && ME) { ME = null; if (poll) clearInterval(poll); showLogin(); throw new Error('Please sign in again.'); }
-  if (!res.ok) throw new Error(data.error || 'Something went wrong.');
+  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
   return data;
 }
 const now = () => Date.now() + offset;
@@ -202,7 +204,7 @@ const GROUPS = [
   { perm: 'profile.assign', label: 'Marketing', tabs: [['mm', 'Dashboard'], ['mm-profiles', 'Profiles'], ['mm-escalations', 'Escalations']] },
   { perm: 'profile.assign_sr', label: 'Team lead', tabs: [['tl', 'Dashboard'], ['tl-profiles', 'Profiles'], ['tl-escalations', 'Escalations']] },
   { perm: 'profile.own', label: 'My work', tabs: [['sr', 'My profiles'], ['sr-change', 'Change requests'], ['sr-escalations', 'Escalations']] },
-  { label: 'Chats', tabs: [['chats', 'Chats']] },
+  { label: '', tabs: [['chats', 'Chats']] },
 ];
 function myGroups() { return ME ? GROUPS.filter((g) => !g.perm || (ME.perms.includes('admin.all') ? g.perm === 'admin.all' : has(g.perm))) : []; }
 function badge(key) {
@@ -245,7 +247,7 @@ function render() {
   const keep = dirtyForm ? root.querySelector('form[data-guard][id]') : null;
   const ae = keep && keep.contains(document.activeElement) ? document.activeElement : null;
   const caret = ae && 'selectionStart' in ae ? [ae.selectionStart, ae.selectionEnd] : null;
-  const dock = groups.map((g) => (groups.length > 1 ? `<span class="grp">${g.label}</span>` : '') + g.tabs.map(([k, l]) => `<a href="#/${k}" class="${k === key ? 'on' : ''}">${l}${badge(k)}</a>`).join('')).join('');
+  const dock = groups.map((g) => (groups.length > 1 && g.label ? `<span class="grp">${g.label}</span>` : '') + g.tabs.map(([k, l]) => `<a href="#/${k}" class="${k === key ? 'on' : ''}">${l}${badge(k)}</a>`).join('')).join('');
   root.innerHTML = `
   <div class="top">
     <div class="bar">
@@ -255,7 +257,7 @@ function render() {
         ${notifBell()}
         <label class="search"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input id="q" aria-label="Search" placeholder="Search candidates, technology..." value="${esc(Q)}"></label>
         <div class="who">${av(ME.name, 34, ME.avatar_url)}<div><b>${esc(ME.name)}</b><small>${esc(ME.role || 'No role')}</small></div></div>
-        <button class="btn bs" data-act="avatar" title="Change profile photo">Photo</button>
+        <button class="btn bs" data-act="settings" title="Profile settings">Settings</button>
         <button class="btn bs" data-act="password">Password</button>
         <button class="btn bs" data-act="logout">Log out</button>
       </div>
@@ -825,10 +827,24 @@ function candInfo(c, r) {
     <div style="display:block"><span>Resumes</span><div class="acts" style="margin-top:6px">${c.files.filter((f) => f.kind !== 'doc' && (!r || f.request_id === r.id || f.kind === 'final')).map(fileLink).join(' · ') || '-'}</div></div></div>`;
 }
 // ============ NBChats ============
+const REACTION_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
+function seenTicks(m) {
+  const c = CHATS.find((x) => x.id === ACTIVE_CHAT); if (!c) return '';
+  const others = c.members.filter((x) => x.id !== ME.id).map((x) => x.id);
+  const readBy = m.read_by || [];
+  const seen = others.length > 0 && others.every((id) => readBy.includes(id));
+  return `<span class="ticks ${seen ? 'seen' : ''}" title="${seen ? 'Seen' : 'Sent'}">${seen ? '✓✓' : '✓'}</span>`;
+}
 function chatMsgHtml(m) {
   const mine = m.sender_id === ME.id;
   const sender = m.sender || S.users.find((x) => x.id === m.sender_id) || {};
-  return `<div class="chat-msg ${mine ? 'me' : ''}"><div class="meta">${mine ? 'You' : esc(sender.name || 'User')}</div><div>${esc(m.body)}</div><div class="time">${when(m.created_at)}</div></div>`;
+  const grouped = {};
+  (m.reactions || []).forEach((r) => {
+    if (!grouped[r.emoji]) grouped[r.emoji] = { count: 0, mine: false };
+    grouped[r.emoji].count++; if (r.user_id === ME.id) grouped[r.emoji].mine = true;
+  });
+  const chips = Object.entries(grouped).map(([emoji, g]) => `<button class="reaction ${g.mine ? 'mine' : ''}" data-act="reaction" data-id="${m.id}" data-emoji="${emoji}" title="Toggle reaction">${emoji} ${g.count}</button>`).join('');
+  return `<div class="chat-msg ${mine ? 'me' : ''}"><div class="meta">${mine ? 'You' : esc(sender.name || 'User')}</div><div>${esc(m.body)}</div>${chips ? `<div class="reactions">${chips}</div>` : ''}<div class="time">${when(m.created_at)} ${mine ? seenTicks(m) : ''}</div><div class="react-tools">${REACTION_EMOJIS.map((e) => `<button data-act="reaction" data-id="${m.id}" data-emoji="${e}" title="React">${e}</button>`).join('')}</div></div>`;
 }
 function chatRow(c) {
   const p = c.is_group ? null : c.other;
@@ -838,39 +854,145 @@ function chatRow(c) {
   const last = c.last_message ? c.last_message.body : 'No messages yet';
   return `<button class="chat-row ${ACTIVE_CHAT === c.id ? 'on' : ''}" data-act="chat-open" data-id="${c.id}">${avatar}<div class="cm"><b>${esc(c.name)}${c.unread ? ` <span class="tag" style="background:#dc2626;color:#fff">${c.unread}</span>` : ''}</b><span>${esc(last.slice(0, 60))}</span></div></button>`;
 }
-function mentionSuggestions(term) {
-  if (!term) return [];
-  const t = term.toLowerCase();
-  return S.users.filter((u) => u.active && u.id !== ME.id && (u.name + ' ' + u.email).toLowerCase().includes(t)).slice(0, 6);
+function typingPeople(chatId) {
+  if (!ME || !S) return [];
+  const people = [];
+  for (const p of TYPING.values()) {
+    if (p.chat_id !== chatId || p.user_id === ME.id || p.expires <= Date.now()) continue;
+    const u = S.users.find((x) => x.id === p.user_id);
+    people.push({ ...p, name: (u && u.name) || p.name, avatar_url: (u && u.avatar_url) || p.avatar_url || null });
+  }
+  return people.sort((a, b) => a.name.localeCompare(b.name));
 }
+function typingIndicatorHtml() {
+  const people = ACTIVE_CHAT ? typingPeople(ACTIVE_CHAT) : [];
+  return people.map((p) => `<div class="typing-person">${av(p.name, 24, p.avatar_url)}<span>${esc(p.name)} is typing...</span></div>`).join('');
+}
+function updateTypingIndicator() {
+  const el = document.getElementById('typing-indicator');
+  if (el) el.innerHTML = typingIndicatorHtml();
+}
+function clearTypingUsers() {
+  TYPING.forEach((p) => clearTimeout(p.timer));
+  TYPING.clear();
+}
+function receiveTyping(p) {
+  if (!p || !ME) return;
+  const chatId = Number(p.chat_id), userId = Number(p.user_id);
+  if (!Number.isFinite(chatId) || !Number.isFinite(userId) || userId === ME.id) return;
+  const key = `${chatId}:${userId}`;
+  const old = TYPING.get(key);
+  if (old && old.timer) clearTimeout(old.timer);
+  if (!p.typing) {
+    TYPING.delete(key);
+    if (chatId === ACTIVE_CHAT) updateTypingIndicator();
+    return;
+  }
+  const person = { chat_id: chatId, user_id: userId, name: String(p.name || 'User'), avatar_url: p.avatar_url || null, expires: Date.now() + 5000, timer: null };
+  person.timer = setTimeout(() => {
+    TYPING.delete(key);
+    if (chatId === ACTIVE_CHAT) updateTypingIndicator();
+  }, 5000);
+  TYPING.set(key, person);
+  if (chatId === ACTIVE_CHAT) updateTypingIndicator();
+}
+function sendTyping(typing) {
+  if (!chatChannel || !ME || !ACTIVE_CHAT) return false;
+  try {
+    chatChannel.send({
+      type: 'broadcast', event: 'chat-typing',
+      payload: { chat_id: ACTIVE_CHAT, user_id: ME.id, name: ME.name, avatar_url: ME.avatar_url || null, typing },
+    }).catch(() => {});
+    return true;
+  } catch { return false; }
+}
+function stopTyping() {
+  clearTimeout(typingTimer); typingTimer = null;
+  if (typingActive) { sendTyping(false); typingActive = false; }
+}
+function noteTyping() {
+  const input = document.getElementById('chat-input');
+  const hasText = !!(input && input.value.trim());
+  clearTimeout(typingTimer); typingTimer = null;
+  if (!hasText) { stopTyping(); return; }
+  if (!typingActive && sendTyping(true)) typingActive = true;
+  typingTimer = setTimeout(() => {
+    sendTyping(false); typingActive = false; typingTimer = null;
+  }, 2000);
+}
+function mentionContext(input) {
+  const caret = input.selectionStart ?? input.value.length;
+  const before = input.value.slice(0, caret);
+  const at = before.lastIndexOf('@');
+  if (at < 0 || (at > 0 && !/\s/.test(before[at - 1]))) return null;
+  const term = before.slice(at + 1);
+  if (/\s$/.test(term) || term.includes('@')) return null;
+  return { start: at, end: caret, term };
+}
+function mentionSuggestions(term) {
+  const c = CHATS.find((x) => x.id === ACTIVE_CHAT);
+  if (!c) return [];
+  const t = String(term || '').toLowerCase();
+  return c.members
+    .map((m) => S.users.find((u) => u.id === m.id) || m)
+    .filter((u) => u.active !== false && u.id !== ME.id && (!t || (u.name + ' ' + u.email).toLowerCase().includes(t)))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+function filterMemberRows(form) {
+  if (!form) return;
+  const q = form.querySelector('#member-q'); const role = form.querySelector('#member-role');
+  const t = (q && q.value || '').toLowerCase(); const r = role ? role.value : '';
+  form.querySelectorAll('[data-member-row]').forEach((row) => {
+    const okQ = !t || (row.dataset.name + ' ' + row.dataset.email).toLowerCase().includes(t);
+    const okR = !r || row.dataset.role === r;
+    row.style.display = okQ && okR ? '' : 'none';
+  });
+}
+const memberFilterUI = (people) => {
+  const roles = [...new Set(people.map((u) => u.role || 'No role'))].sort();
+  return `<div style="display:flex;gap:8px;margin:8px 0"><input id="member-q" class="inp" placeholder="Search members..." autocomplete="off"><select id="member-role" class="sel"><option value="">All roles</option>${roles.map((r) => `<option value="${esc(r)}">${esc(r)}</option>`).join('')}</select></div>`;
+};
 function updateMentionDrop() {
   const compose = document.querySelector('.chat-compose'); if (!compose) return;
+  const input = compose.querySelector('#chat-input');
   const drop = compose.querySelector('.mention-drop');
-  const list = mentionSuggestions(UI.mentionTerm);
+  const context = input ? mentionContext(input) : null;
+  UI.mentionTerm = context ? context.term : '';
+  const list = context ? mentionSuggestions(UI.mentionTerm) : [];
   if (!list.length) { if (drop) drop.remove(); return; }
   const el = drop || document.createElement('div');
   el.className = 'mention-drop';
-  el.innerHTML = list.map((u) => `<button data-act="mention-pick" data-name="${esc(u.name)}">${esc(u.name)} · ${esc(u.email)}</button>`).join('');
+  el.innerHTML = list.map((u) => `<button type="button" data-act="mention-pick" data-name="${esc(u.name)}">${esc(u.name)} · ${esc(u.email)}</button>`).join('');
   if (!drop) compose.appendChild(el);
 }
 function chatConversation() {
   const c = CHATS.find((x) => x.id === ACTIVE_CHAT);
   if (!c) return `<div class="chat-main">${empty('Select a chat, or search a name/email on the left to start one.')}</div>`;
+  const groupAdmin = c.is_group && has('admin.all') ? `<span class="acts" style="margin-left:auto">${btn('Group settings', 'chat-group-settings', { id: c.id }, 'bs')}${btn('Delete', 'chat-group-delete', { id: c.id }, 'bd')}</span>` : '';
   const head = c.is_group
-    ? `<div class="av" style="width:34px;height:34px;background:#e0e7ff;color:#3730a3;display:flex;align-items:center;justify-content:center;font-weight:700">G</div><div><b>${esc(c.name)}</b><div class="muted" style="font-size:12px">${c.members.length} members</div></div>`
+    ? `<div class="av" style="width:34px;height:34px;background:#e0e7ff;color:#3730a3;display:flex;align-items:center;justify-content:center;font-weight:700">G</div><div><b>${esc(c.name)}</b><div class="muted" style="font-size:12px">${c.members.length} members · ${c.message_permission === 'admins' ? 'Admin & Manager can post' : c.message_permission === 'custom' ? 'Selected members can post' : 'Everyone can post'}</div></div>${groupAdmin}`
     : `${av(c.other ? c.other.name : '?', 34, c.other && c.other.avatar_url)}<b>${esc(c.name)}</b>`;
+  const meMember = c.members.find((x) => x.id === ME.id);
+  const canPost = !c.is_group || c.message_permission === 'all'
+    || (c.message_permission === 'admins' && (has('admin.all') || has('desk.manage')))
+    || (c.message_permission === 'custom' && meMember && meMember.can_post !== false);
+  const compose = canPost
+    ? `<div class="chat-compose"><input id="chat-input" class="inp" placeholder="Write a message... use @name to mention" value="${esc(UI.chatDraft || '')}" autocomplete="off">${btn('Send', 'chat-send', {}, 'bp')}</div>`
+    : `<div class="chat-compose"><span class="muted">You do not have permission to send messages in this group.</span></div>`;
   return `<div class="chat-main">
     <div class="chat-head">${head}</div>
     <div class="chat-msgs" id="chat-msgs">${CHAT_MSGS.map(chatMsgHtml).join('') || empty('No messages yet. Say hello!')}</div>
-    <div class="chat-compose">
-      <input id="chat-input" class="inp" placeholder="Write a message... use @name to mention" value="${esc(UI.chatDraft || '')}" autocomplete="off">
-      ${btn('Send', 'chat-send', {}, 'bp')}
-    </div>
+    <div class="typing-indicator" id="typing-indicator">${typingIndicatorHtml()}</div>
+    ${compose}
   </div>`;
 }
 VIEWS.chats = () => {
   const q = (UI.chatSearch || '').toLowerCase();
-  const results = q ? S.users.filter((u) => u.active && u.id !== ME.id && (u.name + ' ' + u.email).toLowerCase().includes(q)).slice(0, 8) : [];
+  const people = S.users.filter((u) => u.active && u.id !== ME.id)
+    .filter((u) => !q || (u.name + ' ' + u.email).toLowerCase().includes(q))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const groups = CHATS.filter((c) => c.is_group);
+  const userRow = (u) => `<button class="chat-row" data-act="chat-direct" data-user="${u.id}">${av(u.name, 34, u.avatar_url)}<div class="cm"><b>${esc(u.name)}</b><span>${esc(u.email)}</span></div></button>`;
   return {
     title: 'NBChats', sub: 'Direct messages and groups. Mention someone with @name.',
     kpis: null,
@@ -878,8 +1000,9 @@ VIEWS.chats = () => {
     body: `<div class="chat-wrap">
       <div class="chat-side">
         <input id="chat-search" class="inp" placeholder="Search name or email..." value="${esc(UI.chatSearch || '')}" autocomplete="off">
-        ${results.length ? `<div class="card" style="padding:8px">${results.map((u) => `<button class="chat-row" data-act="chat-direct" data-user="${u.id}">${av(u.name, 34, u.avatar_url)}<div class="cm"><b>${esc(u.name)}</b><span>${esc(u.email)}</span></div></button>`).join('')}</div>` : ''}
-        <div class="chat-list">${CHATS.map(chatRow).join('') || empty('No chats yet. Search a user above to start.')}</div>
+        ${groups.length && !q ? `<div class="kl" style="margin:4px 2px">Groups</div><div class="chat-list">${groups.map(chatRow).join('')}</div>` : ''}
+        <div class="kl" style="margin:4px 2px">${q ? 'Matching users' : 'Users A–Z'}</div>
+        <div class="chat-list">${people.map(userRow).join('') || empty('No users found.')}</div>
       </div>
       ${chatConversation()}
     </div>`,
@@ -892,21 +1015,41 @@ async function loadChats() {
   if (location.hash.replace(/^#\/?/, '') === 'chats') render();
 }
 async function openChat(id) {
-  ACTIVE_CHAT = id; UI.chatDraft = ''; UI.mentionTerm = '';
+  stopTyping(); clearTypingUsers();
+  ACTIVE_CHAT = id; UI.chatDraft = ''; UI.mentionTerm = ''; CHAT_MSGS = [];
+  if (location.hash.replace(/^#\/?/, '') !== 'chats') location.hash = '#/chats'; else render();
   try {
-    const data = await api(`/api/chats/${id}/messages`);
+    const [data] = await Promise.all([
+      api(`/api/chats/${id}/messages`),
+      api(`/api/chats/${id}/read`, { method: 'POST' }).catch(() => {}),
+    ]);
+    if (ACTIVE_CHAT !== id) return;
     CHAT_MSGS = data.messages;
-    await api(`/api/chats/${id}/read`, { method: 'POST' }).catch(() => {});
     NOTIFS = NOTIFS.filter((n) => n.chat_id !== id);
-    if (location.hash.replace(/^#\/?/, '') !== 'chats') location.hash = '#/chats'; else render();
+    render();
   } catch (e) { toast(e.message, true); }
+}
+let msgReloadTimer = null;
+function reloadActiveMessages() {
+  if (!ACTIVE_CHAT || !location.hash.includes('chats')) return;
+  clearTimeout(msgReloadTimer);
+  msgReloadTimer = setTimeout(async () => {
+    try {
+      const d = await api(`/api/chats/${ACTIVE_CHAT}/messages`);
+      CHAT_MSGS = d.messages;
+      render();
+    } catch {}
+  }, 300);
 }
 function connectRealtime() {
   if (!window.supabase || !S.realtime || !S.realtime.url || !S.realtime.key) return;
   try {
     if (sbClient) sbClient.removeAllChannels();
+    chatChannel = null;
     sbClient = window.supabase.createClient(S.realtime.url, S.realtime.key, { auth: { persistSession: false, autoRefreshToken: false } });
-    sbClient.channel('nb-chats')
+    chatChannel = sbClient.channel('nb-chats');
+    chatChannel
+      .on('broadcast', { event: 'chat-typing' }, (p) => receiveTyping(p.payload))
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages' }, (p) => {
         const m = p.new;
         if (ME && ACTIVE_CHAT === m.chat_id && location.hash.includes('chats') && !CHAT_MSGS.some((x) => x.id === m.id)) {
@@ -925,12 +1068,14 @@ function connectRealtime() {
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'chats' }, () => loadChats().catch(() => {}))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'chat_members' }, () => loadChats().catch(() => {}))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'message_reactions' }, () => reloadActiveMessages())
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'message_reads' }, () => reloadActiveMessages())
       .subscribe();
   } catch (e) { console.warn('Realtime unavailable', e); }
 }
 
 const ACTIONS = {
-  logout: async () => { await api('/api/logout', { method: 'POST' }).catch(() => {}); ME = null; S = null; if (poll) clearInterval(poll); location.hash = ''; showLogin(); },
+  logout: async () => { await api('/api/logout', { method: 'POST' }).catch(() => {}); stopTyping(); clearTypingUsers(); ME = null; S = null; if (poll) clearInterval(poll); location.hash = ''; showLogin(); },
   password: () => modal('Change password', '', `<label class="field">Current password<input class="inp" type="password" name="current" required autocomplete="current-password"></label><label class="field">New password<input class="inp" type="password" name="next" minlength="8" required autocomplete="new-password"></label>`, { onSubmit: async (fd) => { await api('/api/me/password', { method: 'POST', body: Object.fromEntries(fd) }); toast('Password changed'); } }),
   assign: (d) => {
     const r = findReq(d.r); const c = r.cand;
@@ -994,16 +1139,38 @@ const ACTIONS = {
   },
   'chat-open': (d) => openChat(Number(d.id)),
   'chat-direct': async (d) => {
+    const uid = Number(d.user);
+    UI.chatSearch = '';
+    const existing = CHATS.find((c) => !c.is_group && c.other && c.other.id === uid);
+    if (existing) { openChat(existing.id); loadChats().catch(() => {}); return; }
     try {
-      const r = await api('/api/chats/direct', { method: 'POST', body: { user_id: Number(d.user) } });
-      UI.chatSearch = '';
+      const r = await api('/api/chats/direct', { method: 'POST', body: { user_id: uid } });
       await loadChats();
       await openChat(r.chat_id);
     } catch (e) { toast(e.message, true); }
   },
   'chat-group': () => {
     const people = S.users.filter((u) => u.active && u.id !== ME.id);
-    modal('New group', 'Only Admin can create groups. Pick at least one member.', `<label class="field"><span>Group name <span class="req">*</span></span><input class="inp" name="name" required></label><div class="kl" style="margin:10px 0 6px">Members</div><div class="list">${people.map((u) => `<label class="perm"><input type="checkbox" name="member_ids" value="${u.id}"><div>${av(u.name, 30, u.avatar_url)} <b>${esc(u.name)}</b><small>${esc(u.email)}</small></div></label>`).join('')}</div>`, { onSubmit: async (fd) => { const r = await api('/api/chats/group', { method: 'POST', body: { name: fd.get('name'), member_ids: fd.getAll('member_ids').map(Number) } }); await loadChats(); await openChat(r.chat_id); toast('Group created'); } });
+    modal('New group', 'Only Admin can create groups. Pick at least one member.', `<label class="field"><span>Group name <span class="req">*</span></span><input class="inp" name="name" required></label><label class="field" style="margin-top:10px"><span>Who can send messages?</span><select class="sel" name="message_permission"><option value="all">Everyone in the group</option><option value="admins">Only Admin and Manager</option><option value="custom">Specific users (choose later in Group settings)</option></select></label>${memberFilterUI(people)}<div class="kl" style="margin:10px 0 6px">Members</div><div class="list">${people.map((u) => `<label class="perm" data-member-row data-name="${esc(u.name)}" data-email="${esc(u.email)}" data-role="${esc(u.role || 'No role')}"><input type="checkbox" name="member_ids" value="${u.id}"><div>${av(u.name, 30, u.avatar_url)} <b>${esc(u.name)}</b><small>${esc(u.email)}</small></div></label>`).join('')}</div>`, { onSubmit: async (fd) => { const r = await api('/api/chats/group', { method: 'POST', body: { name: fd.get('name'), message_permission: fd.get('message_permission'), member_ids: fd.getAll('member_ids').map(Number) } }); await loadChats(); await openChat(r.chat_id); toast('Group created'); } });
+  },
+  reaction: async (d) => {
+    try {
+      await api(`/api/messages/${Number(d.id)}/reactions`, { method: 'POST', body: { emoji: d.emoji } });
+      if (!ACTIVE_CHAT) return;
+      const data = await api(`/api/chats/${ACTIVE_CHAT}/messages`);
+      CHAT_MSGS = data.messages;
+      render();
+    } catch (e) { toast(e.message, true); }
+  },
+  'chat-group-settings': (d) => {
+    const c = CHATS.find((x) => x.id === Number(d.id)); if (!c) return;
+    const people = S.users.filter((u) => u.active);
+    const permission = c.message_permission || 'all';
+    modal(`Group settings: ${esc(c.name)}`, 'Only Admin can edit groups.', `<label class="field"><span>Group name</span><input class="inp" name="name" value="${esc(c.name)}" required></label><label class="field" style="margin-top:10px"><span>Who can send messages?</span><select class="sel" name="message_permission">${[['all', 'Everyone in the group'], ['admins', 'Only Admin and Manager'], ['custom', 'Specific users (tick can post below)']].map(([v, l]) => `<option value="${v}" ${permission === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>${memberFilterUI(people)}<div class="kl" style="margin:10px 0 6px">Members &amp; posting</div><div class="list">${people.map((u) => { const m = c.members.find((x) => x.id === u.id); return `<div class="perm" data-member-row data-name="${esc(u.name)}" data-email="${esc(u.email)}" data-role="${esc(u.role || 'No role')}"><label><input type="checkbox" name="member_ids" value="${u.id}" ${m ? 'checked' : ''}><div><b>${esc(u.name)}</b><small>${esc(u.email)}</small></div></label>${m ? `<label style="margin-left:26px;font-size:12px"><input type="checkbox" name="can_post_${u.id}" ${m.can_post !== false ? 'checked' : ''}> can post</label>` : ''}</div>`; }).join('')}</div>`, { onSubmit: async (fd) => { const memberIds = fd.getAll('member_ids').map(Number); const canPost = {}; memberIds.forEach((id) => { canPost[id] = fd.get(`can_post_${id}`) ? true : false; }); await api(`/api/chats/${c.id}`, { method: 'PUT', body: { name: fd.get('name'), message_permission: fd.get('message_permission'), member_ids: memberIds, can_post: canPost } }); toast('Group updated'); await loadChats(); if (ACTIVE_CHAT === c.id) openChat(c.id); } });
+  },
+  'chat-group-delete': (d) => {
+    const c = CHATS.find((x) => x.id === Number(d.id)); if (!c) return;
+    modal(`Delete group: ${esc(c.name)}`, 'This deletes the group with its messages, reactions and notifications.', '<p class="muted">This cannot be undone. Are you sure?</p>', { danger: true, submitLabel: 'Delete group', onSubmit: async () => { await api(`/api/chats/${c.id}`, { method: 'DELETE' }); if (ACTIVE_CHAT === c.id) { ACTIVE_CHAT = null; CHAT_MSGS = []; } await loadChats(); render(); toast('Group deleted'); } });
   },
   'chat-send': async () => {
     const input = document.getElementById('chat-input');
@@ -1011,6 +1178,7 @@ const ACTIONS = {
     if (!body || !ACTIVE_CHAT) return;
     try {
       await api(`/api/chats/${ACTIVE_CHAT}/messages`, { method: 'POST', body: { body } });
+      stopTyping();
       UI.chatDraft = ''; UI.mentionTerm = '';
       const data = await api(`/api/chats/${ACTIVE_CHAT}/messages`);
       CHAT_MSGS = data.messages;
@@ -1019,15 +1187,24 @@ const ACTIONS = {
   },
   'mention-pick': (d) => {
     const input = document.getElementById('chat-input');
-    const cur = input ? input.value : UI.chatDraft || '';
-    const idx = cur.lastIndexOf('@');
-    const next = (idx >= 0 ? cur.slice(0, idx) : cur) + '@' + d.name + ' ';
+    if (!input) return;
+    const cur = input.value;
+    const context = mentionContext(input);
+    const start = context ? context.start : cur.lastIndexOf('@');
+    const end = context ? context.end : cur.length;
+    const before = start >= 0 ? cur.slice(0, start) : cur;
+    const after = context ? cur.slice(end) : '';
+    const mention = '@' + d.name + ' ';
+    const next = before + mention + after;
+    const caret = before.length + mention.length;
     UI.chatDraft = next; UI.mentionTerm = '';
-    if (input) { input.value = next; input.focus(); input.setSelectionRange(next.length, next.length); }
-    updateMentionDrop();
+    input.value = next; input.focus(); input.setSelectionRange(caret, caret);
+    const drop = document.querySelector('.mention-drop'); if (drop) drop.remove();
+    noteTyping();
   },
-  avatar: () => {
-    modal('Change profile photo', 'Upload a new avatar image.', `<label class="field"><span>Image <span class="req">*</span></span><input class="inp" type="file" name="avatar" accept="image/*" required></label>`, { submitLabel: 'Upload', onSubmit: async (fd) => { const r = await api('/api/me/avatar', { method: 'POST', form: fd }); ME.avatar_url = r.avatar_url; const me = S.users.find((x) => x.id === ME.id); if (me) me.avatar_url = r.avatar_url; toast('Photo updated'); } });
+  settings: () => {
+    const me = S.users.find((x) => x.id === ME.id) || ME;
+    modal('Settings', 'Your profile photo and account.', `<div class="acts" style="align-items:center;gap:12px">${av(me.name, 54, me.avatar_url)}<div><b>${esc(me.name)}</b><div class="muted">${esc(me.email)}</div></div></div><label class="field" style="margin-top:14px"><span>Profile photo (PFP) <span class="req">*</span></span><input class="inp" type="file" name="avatar" accept="image/*" required></label><div class="note" style="display:block">Need a new password? Use the <b>Password</b> button in the header.</div>`, { submitLabel: 'Upload photo', onSubmit: async (fd) => { const r = await api('/api/me/avatar', { method: 'POST', form: fd }); ME.avatar_url = r.avatar_url; const x = S.users.find((u) => u.id === ME.id); if (x) x.avatar_url = r.avatar_url; toast('Photo updated'); } });
   },
   'notif-read-all': async () => { await api('/api/notifications/read-all', { method: 'POST' }).catch(() => {}); NOTIFS = []; render(); },
   'pick-ext': (d) => { UI.ext = Number(d.c); render(); },
@@ -1158,14 +1335,16 @@ document.addEventListener('click', (e) => {
   const ext = e.target.closest('[data-ext]'); if (ext) UI.ext = Number(ext.dataset.ext);
   const pre = e.target.closest('[data-pre]'); if (pre) UI.changeFor = Number(pre.dataset.pre);
 });
+document.addEventListener('focusout', (e) => { if (e.target.id === 'chat-input') stopTyping(); });
+window.addEventListener('pagehide', stopTyping);
 document.addEventListener('change', (e) => { const f = e.target.closest('[data-filter]'); if (f) { F[f.dataset.filter] = f.value; render(); } });
 let qTimer = null, filterTimer = null, chatSearchTimer = null;
 document.addEventListener('input', (e) => {
+  if (e.target.id === 'member-q') { filterMemberRows(e.target.closest('form')); return; }
   if (e.target.id === 'chat-input') {
     UI.chatDraft = e.target.value;
-    const at = e.target.value.lastIndexOf('@');
-    UI.mentionTerm = at >= 0 ? e.target.value.slice(at + 1).split(' ')[0] : '';
     updateMentionDrop();
+    noteTyping();
     return;
   }
   if (e.target.id === 'chat-search') {
@@ -1184,6 +1363,7 @@ document.addEventListener('input', (e) => {
   }
   if (e.target.closest('[data-guard]')) dirtyForm = true;
 });
+document.addEventListener('change', (e) => { if (e.target.id === 'member-role') filterMemberRows(e.target.closest('form')); });
 window.addEventListener('hashchange', () => { dirtyForm = false; if (location.hash.includes('chats')) loadChats().catch(() => {}); render(); });
 document.addEventListener('click', (e) => {
   const n = e.target.closest('[data-chat]');
@@ -1218,8 +1398,10 @@ function connect() {
   poll = setInterval(() => { if (ME) refresh().catch(() => {}); }, 5000);
 }
 async function startSession() {
-  // me + state in parallel: one round-trip instead of two sequential ones
-  const [me, data] = await Promise.all([api('/api/me'), api('/api/state')]);
+  // Check sign-in first: a logged-out visitor should not fire a doomed /api/state request.
+  const me = await api('/api/me').catch(() => null);
+  if (!me) { ME = null; showLogin(); return; }
+  const data = await api('/api/state');
   ME = me; S = data; offset = data.now - Date.now(); lastSig = stateSig(data); NOTIFS = data.notifications || []; render(); connect(); connectRealtime(); loadChats().catch(() => {});
 }
 function showLogin() { modalRoot.innerHTML = ''; renderLogin(root, api, startSession); }

@@ -88,3 +88,42 @@ begin
     alter publication supabase_realtime add table public.notifications;
   end if;
 end $$;
+
+-- ============================================================
+-- NBChats v2: group posting permission, emoji reactions, seen receipts
+-- Run this after the first NBChats schema.
+-- ============================================================
+
+-- 11) Group mein kaun message kar sakta hai: all | admins | custom
+alter table chats add column if not exists message_permission text not null default 'all';
+-- custom permission ke liye har member ka apna can_post flag
+alter table chat_members add column if not exists can_post boolean not null default true;
+
+-- 12) Emoji reactions: har user apne reaction se toggle kar sakta hai
+create table if not exists message_reactions (
+  message_id bigint not null references messages(id) on delete cascade,
+  user_id    bigint not null references users(id) on delete cascade,
+  emoji      text not null,
+  primary key (message_id, user_id, emoji)
+);
+
+-- 13) Seen receipts: kaun-kaun users ne kaunsa message dekha
+create table if not exists message_reads (
+  message_id bigint not null references messages(id) on delete cascade,
+  user_id    bigint not null references users(id) on delete cascade,
+  read_at    bigint not null default (extract(epoch from now()) * 1000)::bigint,
+  primary key (message_id, user_id)
+);
+
+grant select, insert, update, delete on message_reactions, message_reads to anon, authenticated, service_role;
+
+-- Realtime ke liye bhi add karo (agar pehle se na ho)
+do $$
+begin
+  if not exists (select 1 from pg_publication_tables where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'message_reactions') then
+    alter publication supabase_realtime add table public.message_reactions;
+  end if;
+  if not exists (select 1 from pg_publication_tables where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'message_reads') then
+    alter publication supabase_realtime add table public.message_reads;
+  end if;
+end $$;

@@ -240,6 +240,10 @@ tr.click{cursor:pointer}tr.click:hover td{background:#fafbff}
 .chat-msg .time{font-size:10px;opacity:.6;margin-top:2px;text-align:right}
 .chat-compose{display:flex;gap:8px;padding:12px;border-top:1px solid #eef1f7;position:relative}
 .chat-compose .inp{flex:1}
+.typing-indicator{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:5px 16px 0;background:#fff;min-height:29px}
+.typing-indicator:empty{display:none}
+.typing-person{display:flex;align-items:center;gap:6px;color:#64748b;font-size:12px}
+.typing-person .av{flex:none}
 img.av{object-fit:cover;border-radius:50%}
 .notif{position:relative}
 .notif-btn{position:relative;display:flex;align-items:center;justify-content:center}
@@ -254,3 +258,15 @@ img.av{object-fit:cover;border-radius:50%}
 .mention-drop button{display:block;width:100%;text-align:left;padding:8px 12px;border:0;background:#fff;cursor:pointer;font-size:13px}
 .mention-drop button:hover{background:#f1f5f9}
 @media (max-width:900px){.chat-wrap{flex-direction:column}.chat-side{width:100%}}
+
+/* NBChats v2: reactions + seen ticks */
+.chat-msg{position:relative}
+.reactions{display:flex;gap:4px;margin-top:4px;flex-wrap:wrap}
+.reaction{border:1px solid #e5e7eb;background:#fff;border-radius:10px;padding:1px 6px;font-size:12px;cursor:pointer}
+.reaction.mine{border-color:#2342ff;background:#eef2ff}
+.react-tools{display:none;gap:2px;margin-top:4px}
+.chat-msg:hover .react-tools{display:flex}
+.react-tools button{border:0;background:transparent;cursor:pointer;font-size:14px;padding:1px 3px;border-radius:6px}
+.react-tools button:hover{background:rgba(0,0,0,.08)}
+.ticks{color:#94a3b8;font-weight:700}
+.ticks.seen{color:#53bdeb}
