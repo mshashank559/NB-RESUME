@@ -50,24 +50,18 @@ function playNotificationSound() {
   try {
     unlockNotificationAudio();
     if (!notificationAudio || notificationAudio.state !== 'running') return;
-    const volume = 2;
+    const volume = 0.25;
     const t = notificationAudio.currentTime;
     const oscillator = notificationAudio.createOscillator();
     const gain = notificationAudio.createGain();
-    oscillator.type = 'square';
-    oscillator.frequency.setValueAtTime(880, t);
-    oscillator.frequency.setValueAtTime(1320, t + 0.14);
-    oscillator.frequency.setValueAtTime(880, t + 0.28);
+    oscillator.type = 'sine';
+    oscillator.frequency.setValueAtTime(600, t);
+    oscillator.frequency.setValueAtTime(800, t + 0.08);
     gain.gain.setValueAtTime(0.0001, t);
     gain.gain.exponentialRampToValueAtTime(volume, t + 0.02);
-    gain.gain.setValueAtTime(volume, t + 0.12);
-    gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.16);
-    gain.gain.setValueAtTime(0.0001, t + 0.2);
-    gain.gain.exponentialRampToValueAtTime(volume, t + 0.22);
-    gain.gain.setValueAtTime(volume, t + 0.32);
-    gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.38);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.3);
     oscillator.connect(gain); gain.connect(notificationAudio.destination);
-    oscillator.start(t); oscillator.stop(t + 0.4);
+    oscillator.start(t); oscillator.stop(t + 0.32);
   } catch {}
 }
 function notificationText(n) {
