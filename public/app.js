@@ -38,30 +38,49 @@ const has = (p) => ME && (ME.perms.includes('admin.all') || ME.perms.includes(p)
 const user = (id) => (S.users || []).find((u) => u.id === id);
 const toast = (msg, bad) => { const t = document.createElement('div'); t.className = 'tst' + (bad ? ' bad' : ''); t.textContent = msg; document.getElementById('toast').append(t); setTimeout(() => t.remove(), 3500); };
 let notificationAudio = null;
+let notificationSoundBuffer = null;
+let notificationSoundLoading = null;
+const NOTIFICATION_SOUND_URL = '/assets/notification.mp3';
+const NOTIFICATION_VOLUME = 0.25;
+
+function loadNotificationSound() {
+  if (!notificationAudio || notificationSoundBuffer || notificationSoundLoading) return notificationSoundLoading;
+  notificationSoundLoading = fetch(NOTIFICATION_SOUND_URL)
+    .then((res) => {
+      if (!res.ok) throw new Error('Notification sound failed to load.');
+      return res.arrayBuffer();
+    })
+    .then((data) => notificationAudio.decodeAudioData(data))
+    .then((buffer) => { notificationSoundBuffer = buffer; })
+    .catch(() => {})
+    .finally(() => { notificationSoundLoading = null; });
+  return notificationSoundLoading;
+}
+
 function unlockNotificationAudio() {
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
     if (!notificationAudio) notificationAudio = new AudioCtx();
     if (notificationAudio.state === 'suspended') notificationAudio.resume().catch(() => {});
+    loadNotificationSound();
   } catch {}
 }
-function playNotificationSound() {
+
+async function playNotificationSound() {
   try {
     unlockNotificationAudio();
-    if (!notificationAudio || notificationAudio.state !== 'running') return;
-    const volume = 0.25;
-    const t = notificationAudio.currentTime;
-    const oscillator = notificationAudio.createOscillator();
+    if (!notificationAudio) return;
+    if (notificationAudio.state === 'suspended') await notificationAudio.resume().catch(() => {});
+    if (notificationAudio.state !== 'running') return;
+    if (!notificationSoundBuffer) await loadNotificationSound();
+    if (!notificationSoundBuffer || notificationAudio.state !== 'running') return;
+    const source = notificationAudio.createBufferSource();
     const gain = notificationAudio.createGain();
-    oscillator.type = 'sine';
-    oscillator.frequency.setValueAtTime(600, t);
-    oscillator.frequency.setValueAtTime(800, t + 0.08);
-    gain.gain.setValueAtTime(0.0001, t);
-    gain.gain.exponentialRampToValueAtTime(volume, t + 0.02);
-    gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.3);
-    oscillator.connect(gain); gain.connect(notificationAudio.destination);
-    oscillator.start(t); oscillator.stop(t + 0.32);
+    source.buffer = notificationSoundBuffer;
+    gain.gain.value = NOTIFICATION_VOLUME;
+    source.connect(gain); gain.connect(notificationAudio.destination);
+    source.start();
   } catch {}
 }
 function notificationText(n) {
