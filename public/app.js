@@ -41,7 +41,7 @@ let notificationAudio = null;
 let notificationSoundBuffer = null;
 let notificationSoundLoading = null;
 const NOTIFICATION_SOUND_URL = '/assets/notification.mp3';
-const NOTIFICATION_VOLUME = 0.25;
+const NOTIFICATION_VOLUME = 2.5;
 
 function loadNotificationSound() {
   if (!notificationAudio || notificationSoundBuffer || notificationSoundLoading) return notificationSoundLoading;
