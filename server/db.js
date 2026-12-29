@@ -5,6 +5,7 @@ const crypto = require('crypto');
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 const { createClient } = require('@supabase/supabase-js');
 const ws = require('ws');
+const { seedDemo } = require('./seed');
 
 if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SECRET_KEY) {
   throw new Error('SUPABASE_URL and SUPABASE_SECRET_KEY must be set in .env');
@@ -48,6 +49,9 @@ async function init() {
     if (Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, r.key)) s[r.key] = r.value;
   }
   settingsCache = s;
+  const seeded = await seedDemo({ supabase, hashPassword, env: process.env });
+  if (seeded.seeded) console.log(`Demo data seeded: ${seeded.users} users and ${seeded.candidates} candidates.`);
+  else if (seeded.skipped === 'not-empty') console.log('Demo seed skipped: the Supabase database is not empty.');
 }
 
 function settings() { return settingsCache; }
@@ -95,4 +99,6 @@ async function deleteFiles(storedNames) {
   if (error) throw error;
 }
 
-module.exports = { supabase, init, settings, setSetting, hashPassword, verifyPassword, PERMS, uploadFile, downloadFile, deleteFiles, SUPABASE_URL: process.env.SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY: process.env.SUPABASE_PUBLISHABLE_KEY };
+async function seed() { return seedDemo({ supabase, hashPassword, env: process.env }); }
+
+module.exports = { supabase, init, seed, settings, setSetting, hashPassword, verifyPassword, PERMS, uploadFile, downloadFile, deleteFiles, SUPABASE_URL: process.env.SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY: process.env.SUPABASE_PUBLISHABLE_KEY };

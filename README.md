@@ -10,10 +10,10 @@ A web app for the resume desk. It tracks each candidate from the moment Sales cl
 * Candidate lists across roles can be filtered by month and an inclusive date range; when both are selected, both filters apply. Admin, Marketing Managers and Marketing TLs can export the currently filtered candidates as XLSX or PDF.
 * SRs (and their TL or manager) raise change requests with the Candidate Resume Alteration Template: candidate name, contact number, technology, technology-change choice, special requirements and the latest resume attachment. These go back to the Manager and follow the same steps.
 * The External team has no login. Create a role with the **External resume team** access (for example "External Resume Team") and add External members to it; users whose only access is External resume team cannot sign in. The Manager assigns requests to them by name and records their steps on the **External timeline** tab.
-* Every screen updates live. A click on one screen (a new candidate, an assignment, Done, a change request, a new user) shows on every other open screen in under a second, with no reload. Screens keep updating behind open dialogs and around half-filled forms, without losing what you typed.
+* Every screen refreshes after a successful write through the existing Supabase Realtime `nb-chats` channel. Each client fetches only its own authorized state; polling remains a fallback if Realtime is unavailable. Half-filled forms are preserved during refreshes.
 * Every candidate has a **Resume history**: every version (v1, v2, ...) with the date, request type, team, who wrote it, who raised the request, deadline and on-time status, notes, and a link to open that version's file, plus the full event timeline. The Assign dialog for a change request shows this history and pre-selects the person who wrote the latest version.
 * Sales dashboards show a live feed of activity on their own and their direct reports' candidates, including change requests and new resume versions.
-* Escalations are pushed by the server the moment a deadline or limit passes, so nobody has to click anything for a resume to show as Escalated.
+* Escalations are calculated whenever state refreshes. A deadline that passes without another write is picked up by the regular refresh/poll; no separate scheduler is required.
 * Escalations tabs: Manager, Admin, Marketing Manager, Marketing TL and SR each have one, showing open and resolved escalations for what they can see. Sales sees escalations of its own candidates on its dashboard.
 
 ## Run it on Windows
@@ -39,22 +39,20 @@ The VS Code **Go Live** button starts a static-file server, not the app's API. T
 
 ### First sign-in
 
-Sign in using the `ADMIN_EMAIL` and `ADMIN_PASSWORD` values in `.env`. On a fresh database, Admin must choose a new password immediately after signing in. The environment credentials are only used when the database is first created.
+Sign in with an active user's email and password provisioned in Supabase. Admin can add users and reset passwords from **Users & roles**. Users whose only permission is `resume.external` cannot sign in; the Manager records their work.
 
 ### Environment settings
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PORT` | `3000` | Local server port |
-| `DATA_DIR` | `./data` | Folder for the database and uploaded files |
-| `ADMIN_EMAIL` | `admin@netbounceplacement.com` | Initial Admin sign-in ID |
-| `ADMIN_PASSWORD` | Set in `.env` | Initial Admin password; used only when creating the database |
-| `ADMIN_NAME` | `Admin` | Initial Admin display name |
-| `SEED_DEMO` | `false` | Set to `true` to create demo users and candidate records on a fresh database |
+| `SUPABASE_URL` | Required | Supabase project URL |
+| `SUPABASE_PUBLISHABLE_KEY` | Required | Browser key used for Supabase Realtime |
+| `SUPABASE_SECRET_KEY` | Required | Server-only key for PostgREST, Storage and Realtime; never commit it |
 
-The server loads `.env` from the project folder. Keep `.env` private; it is excluded from Git. Without demo mode, a fresh database creates only the Admin role and account. To use demo records, set `SEED_DEMO=true` before the first start; this also creates the roles used by the sample team. Demo accounts use `Welcome@123`; do not use demo data for a live deployment.
+The server loads `.env` from the project folder. Keep `.env` private; it is excluded from Git. The current version stores application data in Supabase Postgres and files in the private Storage bucket `uploads` (profile photos use `avatars`). `DATA_DIR` is a legacy unused setting. `ADMIN_EMAIL`, `ADMIN_PASSWORD` and `ADMIN_NAME` are used only when the Node demo seed creates its initial Admin; `SEED_DEMO=true` enables that seed and must stay `false` in normal/live deployments.
 
-To change the port, edit `PORT` in `.env` and restart the app. If you need a completely fresh database, stop the server and run `npm run reset`; **this permanently deletes the database and uploaded files**. The next start creates a new database and uses the current `.env` values.
+To change the port, edit `PORT` in `.env` and restart the app. Do **not** use `npm run reset` as a database migration or against a live Supabase project; schema changes use the additive SQL files in this repository.
 
 ## Adding users (Admin → Users & roles → + Add user)
 
@@ -67,19 +65,31 @@ Pick the role first. The form then asks only for what that role needs:
 | **Any other role** (Manager, Sales Team Lead, Resume Team, Marketing Manager, Admin, or a role you created) | Name, email, password |
 
 Create users in this order: Marketing Managers, then their TLs, then the SRs.
-The new user signs in with the email and password you set, and is asked to choose their own password straight away.
-If you reset someone's password from Edit, they are asked to change it again at their next sign-in.
+The new user signs in with the email and password you set. If you reset someone's password from Edit, they use the new password at their next sign-in.
 
-## Sample data (optional)
+## Demo data and multi-user testing
 
-To try the app with a sample team and sample candidates, start a fresh database with demo mode on:
+Use only a fresh **non-production** Supabase project for demo data. Both seed options refuse to run when `roles`, `users`, `candidates`, `requests`, `files` or `events` contains any row; they never update or delete existing records. Do not run either seed option against the live project.
 
-```bash
-npm run reset
-SEED_DEMO=true npm start
-```
+### Option A — Node seed (`SEED_DEMO`)
 
-Sample users (sachin@, resume@, rudra@, mukesh@, aman@ and others, all `@netbounceplacement.com`) use the password `Welcome@123`. The demo seed does not create Vivek Sharma or Neha Gupta. Run `npm run reset` again before going live.
+1. In the Supabase SQL Editor for the non-production project, run `supabase-schema.sql`, then `supabase-migration.sql`, then `supabase-chats.sql` when NBChats is needed. For a fresh schema, the migration is harmless because it uses `IF NOT EXISTS`.
+2. Create the private document bucket if it does not already exist:
+
+   ```sql
+   insert into storage.buckets (id, name, public)
+   values ('uploads', 'uploads', false)
+   on conflict (id) do nothing;
+   ```
+
+3. Point `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY` and `SUPABASE_SECRET_KEY` in `.env` to that non-production project. Set `SEED_DEMO=true`, choose an `ADMIN_PASSWORD`, and run `npm start`.
+4. The Node seed creates 8 roles, 16 users, 7 candidates, 9 requests and 21 events, including Internal/External assignees and a multi-version change-request history. It creates records only, not uploaded files; use **Sales → Add candidate** to test PDF, Word and image uploads.
+5. Admin signs in with `ADMIN_EMAIL` and `ADMIN_PASSWORD`. Other non-External demo users use `Welcome@123`, for example `sales@netbounceplacement.com`, `resume@netbounceplacement.com`, `sachin@netbounceplacement.com`, `rudra@netbounceplacement.com`, `mukesh@netbounceplacement.com` and `aman@netbounceplacement.com`. External users `shivam.external@netbounceplacement.com` and `pratik@netbounceplacement.com` intentionally cannot sign in; use them to test that restriction.
+6. Set `SEED_DEMO=false` after seeding. A second seed run on the now non-empty database is skipped.
+
+### Option B — SQL-only seed
+
+Run `supabase-seed.sql` in the Supabase SQL Editor after the schema/migration/chat SQL above. It creates the same demo records with the empty-database guard. Its Admin login is `admin@netbounceplacement.com` with password `Welcome@123`; all other non-External demo users use the same demo password. Review `supabase-rls.sql` before exposing any project publicly.
 
 ## Roles are flexible
 
@@ -90,9 +100,9 @@ Roles are not fixed. Admin can add, rename or remove roles on **Users & roles** 
 | Admin | Dashboard, all profiles and timelines, add candidates, full resume desk actions, all escalations, users & roles, login activity and settings. Admin can assign requests and profiles, upload completed resumes, send completed candidates to Marketing, raise changes and manage Marketing assignments. |
 | Resume desk | Assign requests to a person (Internal or External), reassign open requests, update the External timeline, extend a deadline once, send completed candidates to a Marketing Manager, see escalations and the workload-by-person card |
 | Sales | Add candidates, see your own and your direct reports' candidates |
-| Internal resume team | Work on requests assigned to you (My queue, Mine / Whole team filter) and upload final resumes |
-| External resume team | No login. The Manager assigns requests to this person by name and records the work |
-| Marketing manager | Receive profiles, assign them to an SR from **View**, see escalations for their team (including late resumes headed to them) |
+| Internal resume team | Work on requests assigned to you (My queue) and upload final resumes; Manager/Admin can use the Mine / Whole team filter |
+| External resume team (`resume.external`) | No login. The Manager assigns requests to this person by name and records the work |
+| Marketing manager | Receive profiles, assign or reassign a TL/SR from **Profiles** or **View**, see escalations for their team (including late resumes headed to them) |
 | Marketing team lead | Receive automatically assigned profiles and give them to SRs, see escalations for their team |
 | SR | Own profiles, raise change requests, see escalations on their change requests |
 
@@ -133,16 +143,17 @@ The Resume Checklist and candidate notes are visible to everyone who can see tha
 
 ## Where data lives
 
-* `data/resume-tracker.sqlite`: the SQLite database. Back up this file.
-* `data/uploads/`: uploaded resumes and documents.
-
-The database engine is sql.js (SQLite in pure JavaScript), so `npm install` needs no compilers or build tools on Windows, macOS or Linux.
+* Supabase Postgres stores users, candidates, requests, files metadata, events and chat data. Back up the Supabase project.
+* Supabase Storage's private `uploads` bucket stores resumes and documents; the public `avatars` bucket stores profile photos.
+* `supabase-schema.sql` is the base schema for a new project. `supabase-migration.sql` is the additive migration for `requests.assignee_id`; both use non-destructive `IF NOT EXISTS` statements.
+* `supabase-seed.sql` is the optional SQL-only demo seed for a fresh non-production project; `server/seed.js` provides the equivalent `SEED_DEMO` flow.
 
 ## Project layout
 
 ```
-server/index.js   API, sign-in, permissions, live updates (Server-Sent Events)
-server/db.js      Database tables, sample data, settings
+server/index.js   API, sign-in, permissions, Supabase Realtime write broadcasts
+server/db.js      Supabase client, settings, permissions, Storage helpers and seed init
+server/seed.js    Guarded Supabase demo data seed
 public/index.html Page shell
 public/app.js     All dashboards and forms
 public/login.js   Animated login screen
@@ -151,11 +162,7 @@ public/styles.css Styles
 
 ## Deploying
 
-Run it on any server with Node.js 18+, behind HTTPS (for example nginx or Caddy as a reverse proxy). Keep the `data/` folder on persistent storage. If you use nginx, turn off buffering for `/api/events` so live updates arrive straight away:
-
-```
-location /api/events { proxy_pass http://localhost:3000; proxy_buffering off; proxy_read_timeout 1h; }
-```
+Run locally with Node.js 18+ using `npm start`, or deploy the API route files under `api/` to Vercel. Set the Supabase environment variables in the hosting provider and keep the `uploads` bucket private. Apply `supabase-schema.sql` only to a new project; for an existing project apply the additive `supabase-migration.sql` in the Supabase SQL Editor. `supabase-seed.sql` and `SEED_DEMO=true` are only for a fresh non-production project. Live screen refreshes use Supabase Realtime's `nb-chats` channel, not the old `/api/events` SSE endpoint.
 
 ## Using your real logo
 

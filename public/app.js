@@ -9,7 +9,8 @@ const F = {};   // filter state per view
 const UI = {};  // selections (timeline row, external candidate, etc.)
 let Q = '';     // header search
 let CHATS = [], CHAT_MSGS = [], ACTIVE_CHAT = null, NOTIFS = [], sbClient = null, chatChannel = null;
-let chatsSig = null, knownNotificationIds = new Set(), notificationsReady = false;
+let chatsSig = null, knownNotificationIds = new Set(), notificationsReady = false, notificationsSig = '';
+let chatSending = false;
 const TYPING = new Map();
 let typingTimer = null, typingActive = false;
 
@@ -67,6 +68,23 @@ function notificationText(n) {
   const mention = ME && preview.toLowerCase().includes(`@${ME.name.toLowerCase()}`);
   const detail = preview ? `: ${preview.slice(0, 60)}` : '';
   return `${mention ? 'Mention' : 'New message'} from ${actor}${detail}`;
+}
+function renderNotificationBell() {
+  const current = document.querySelector('.notif');
+  if (current && ME) current.outerHTML = notifBell();
+}
+function updateNotifications(incoming = []) {
+  const fresh = notificationsReady ? incoming.filter((n) => !knownNotificationIds.has(n.id)) : [];
+  incoming.forEach((n) => knownNotificationIds.add(n.id));
+  const sig = JSON.stringify(incoming);
+  const changed = sig !== notificationsSig;
+  notificationsSig = sig; NOTIFS = incoming;
+  if (changed) renderNotificationBell();
+  if (ME && fresh.length) { toast(notificationText(fresh[0])); playNotificationSound(); }
+}
+async function loadNotifications() {
+  const data = await api('/api/notifications');
+  updateNotifications(data.notifications || []);
 }
 
 // ============ ui atoms ============
@@ -340,7 +358,7 @@ VIEWS.desk = () => {
       col(card('Internal vs External', 'Open resumes by team', donut([['Internal', open.filter((r) => r.team === 'internal').length, '#2342ff'], ['External', open.filter((r) => r.team === 'external').length, '#a78bfa']], open.length, 'open') +
         `<div class="stat2"><div><div class="kl">Internal on time</div><div class="v">${ot('internal') ?? '-'}${ot('internal') !== null ? '%' : ''}</div></div><div style="background:#faf5ff"><div class="kl">External on time</div><div class="v">${ot('external') ?? '-'}${ot('external') !== null ? '%' : ''}</div></div></div>`), 'w1'))
       + row(col(card('Needs your action', `${todo.length + waiting.length} items`, (todo.length || waiting.length) ? todo.map((r) => escRow(`${esc(r.cand.name)} · ${r.type === 'change' ? 'change request' : 'new lead'}`, `${esc(r.cand.technology)} · from ${esc(r.raised_by_name)} · ${ago(r.created_at)}`, r.type === 'change' ? 'Change' : 'New lead', btn('Assign', 'assign', { r: r.id }), 'a')).join('') + waiting.map((c) => escRow(`${esc(c.name)} · choose marketing team`, `${esc(c.technology)} · waiting ${dur(c.marketing_wait_ms)} since resume completed`, 'Done', btn('Send to marketing', 'send-marketing', { c: c.id }), 'a')).join('') : empty('All caught up. Nothing to assign.'), '<a class="btn bs" href="#/desk-candidates">View all</a>')),
-        col(card('Escalations', `${escs.length} open`, escs.length ? escs.map((r) => escRow(`${esc(r.cand.name)} · ${r.team === 'external' ? 'External' : 'Internal'}`, `${r.deadline_h} h deadline passed ${dur(now() - r.due_at)} ago${r.esc_level === 'admin' ? ' · also with Admin' : ''}`, 'Escalated', escAction(r))).join('') : empty('No escalations. Everything is on time.'), '<a class="btn bs" href="#/desk-escalations">Open</a>'))) + workloadCard(),
+        col(card('Escalations', `${escs.length} open`, escs.length ? escs.map((r) => escRow(`${esc(r.cand.name)} · ${teamLabel(r)}`, `${r.deadline_h} h deadline passed ${dur(now() - r.due_at)} ago${r.esc_level === 'admin' ? ' · also with Admin' : ''}`, 'Escalated', escAction(r))).join('') : empty('No escalations. Everything is on time.'), '<a class="btn bs" href="#/desk-escalations">Open</a>'))) + workloadCard(),
   };
 };
 VIEWS['admin-desk'] = () => {
@@ -366,7 +384,7 @@ VIEWS['desk-candidates'] = () => {
     const externalAction = r && r.team === 'external' && r.status !== 'done'
       ? (has('admin.all') ? btn('Update External', 'external-update', { r: r.id }, 'bs') : `<a class="btn bs" href="#/desk-external" data-ext="${c.id}">Update</a>`)
       : '';
-    const act = `<div class="acts">${r && r.status === 'unassigned' ? btn('Assign', 'assign', { r: r.id }) : ''}${r && r.status === 'accepted' && has('desk.manage') ? btn('Reassign', 'assign', { r: r.id }, 'bs') : ''}${externalAction}${c.waiting_marketing ? btn('Send to marketing', 'send-marketing', { c: c.id }, 'bp') : ''}${has('admin.all') && r && r.status === 'accepted' ? btn('Upload', 'done', { r: r.id }, 'bs') : ''}${r && r.status === 'accepted' && r.state === 'escalated' && !r.extended_h ? btn('Extend once', 'extend', { r: r.id }, 'bs') : ''}${btn('History', 'history', { c: c.id }, 'bs')}${btn('View', 'view', { c: c.id }, 'bs')}</div>`;
+    const act = `<div class="acts">${r && r.status === 'unassigned' ? btn('Assign', 'assign', { r: r.id }) : ''}${r && r.status === 'accepted' && has('desk.manage') ? btn('Reassign', 'assign', { r: r.id }, 'bs') : ''}${externalAction}${c.waiting_marketing ? btn('Send to marketing', 'send-marketing', { c: c.id }, 'bp') : ''}${has('desk.manage') && r && r.status === 'accepted' ? btn('Upload', 'done', { r: r.id }, 'bs') : ''}${r && r.status === 'accepted' && r.state === 'escalated' && !r.extended_h ? btn('Extend once', 'extend', { r: r.id }, 'bs') : ''}${btn('History', 'history', { c: c.id }, 'bs')}${btn('View', 'view', { c: c.id }, 'bs')}</div>`;
     return [nm(c.name, c.phone), esc(c.technology) + (r && r.tech_change ? ' ' + tag('Tech change', '#fff7ed', '#9a3412') : ''), typeTag(r), esc(r ? r.raised_by_name : c.created_by_name), teamLabel(r), candidateStatus(c), c.waiting_marketing ? toneTag('Waiting ' + dur(c.marketing_wait_ms), 'a') : dueTag(r), act];
   });
   return {
@@ -624,7 +642,7 @@ function profileTable(list) {
   return table(['Candidate', 'Technology', 'Resume', 'Assigned to', 'Status', ''], list.map((c) => {
     const f = latestFinal(c);
     const assigned = has('profile.assign') && c.mm_id === ME.id
-      ? [c.tl_name, c.sr_name].filter(Boolean).map(esc).join(' · ') || 'With you'
+      ? assignCell(c)
       : c.sr_id ? esc([c.tl_name, c.sr_name].filter(Boolean).join(' · ')) : assignCell(c);
     return [nm(c.name, c.phone), esc(c.technology), f ? fileLink(f) : '-', assigned, profStatus(c),
       `<div class="acts">${!c.open_request ? btn('Raise change', 'change', { c: c.id }, 'bs') : ''}${btn('History', 'history', { c: c.id }, 'bs')}${btn('View', 'view', { c: c.id }, 'bs')}</div>`];
@@ -733,7 +751,7 @@ VIEWS.admin = () => {
   const c = cands(); const rs = reqs(); const weeks = lastNWeeks(7);
   const open = c.filter((x) => x.status !== 'done');
   const where = [['Unassigned', 'unassigned', '#94a3b8'], ['Assigned', 'accepted', '#7c3aed'], ['Escalated', 'escalated', '#dc2626']].map(([l, k, col]) => [l, open.filter((x) => x.status === k).length, col]);
-  const escs = [...rs.filter((r) => r.state === 'escalated').map((r) => escRow(`${esc(r.cand.name)} · ${r.team === 'external' ? 'External' : 'Internal'}`, `${dur(now() - r.due_at)} past ${r.deadline_h} h deadline · ${r.esc_level === 'admin' ? 'now with Admin' : 'with Manager'}`, r.esc_level === 'admin' ? 'Admin' : 'Manager', btn('View', 'view', { c: r.cand.id }, 'bs'))),
+  const escs = [...rs.filter((r) => r.state === 'escalated').map((r) => escRow(`${esc(r.cand.name)} · ${teamLabel(r)}`, `${dur(now() - r.due_at)} past ${r.deadline_h} h deadline · ${r.esc_level === 'admin' ? 'now with Admin' : 'with Manager'}`, r.esc_level === 'admin' ? 'Admin' : 'Manager', btn('View', 'view', { c: r.cand.id }, 'bs'))),
     ...c.filter((x) => x.mkt_escalated).map((x) => escRow(`${esc(x.name)} · ${esc(x.mm_name)}'s team`, `Not given to an SR in ${dur(now() - x.profile_at)}`, 'Marketing', btn('View', 'view', { c: x.id }, 'bs'), 'a'))];
   const avg = (l) => (l.length ? dur(l.reduce((s, x) => s + x, 0) / l.length) : '-');
   const teamRows = [['internal', 'Internal'], ['external', 'External']].map(([t, l]) => { const d = rs.filter((r) => r.team === t && r.status === 'done'); const o = onTime(d); return [l, d.length, o === null ? '-' : toneTag(o + '%', o >= 80 ? 'g' : 'a'), avg(d.filter((r) => r.accepted_at).map((r) => r.done_at - r.accepted_at))]; })
@@ -1021,35 +1039,44 @@ function chatConversation() {
     ${compose}
   </div>`;
 }
-VIEWS.chats = () => {
+function chatSidebar() {
   const q = (UI.chatSearch || '').toLowerCase();
   const people = S.users.filter((u) => u.active && u.id !== ME.id)
     .filter((u) => !q || (u.name + ' ' + u.email).toLowerCase().includes(q))
     .sort((a, b) => a.name.localeCompare(b.name));
   const groups = CHATS.filter((c) => c.is_group);
   const userRow = (u) => `<button class="chat-row" data-act="chat-direct" data-user="${u.id}">${av(u.name, 34, u.avatar_url)}<div class="cm"><b>${esc(u.name)}</b><span>${esc(u.email)}</span></div></button>`;
-  return {
-    title: 'NBChats', sub: 'Direct messages and groups. Mention someone with @name.',
-    kpis: null,
-    action: has('admin.all') ? btn('+ New group', 'chat-group', {}, 'bs') : '',
-    body: `<div class="chat-wrap">
-      <div class="chat-side">
-        <input id="chat-search" class="inp" placeholder="Search name or email..." value="${esc(UI.chatSearch || '')}" autocomplete="off">
-        ${groups.length && !q ? `<div class="kl" style="margin:4px 2px">Groups</div><div class="chat-list">${groups.map(chatRow).join('')}</div>` : ''}
-        <div class="kl" style="margin:4px 2px">${q ? 'Matching users' : 'Users A–Z'}</div>
-        <div class="chat-list">${people.map(userRow).join('') || empty('No users found.')}</div>
-      </div>
-      ${chatConversation()}
-    </div>`,
-    after: () => { const box = document.getElementById('chat-msgs'); if (box) box.scrollTop = box.scrollHeight; },
-  };
-};
+  return `<div class="chat-side">
+    <input id="chat-search" class="inp" placeholder="Search name or email..." value="${esc(UI.chatSearch || '')}" autocomplete="off">
+    ${groups.length && !q ? `<div class="kl" style="margin:4px 2px">Groups</div><div class="chat-list">${groups.map(chatRow).join('')}</div>` : ''}
+    <div class="kl" style="margin:4px 2px">${q ? 'Matching users' : 'Users A–Z'}</div>
+    <div class="chat-list">${people.map(userRow).join('') || empty('No users found.')}</div>
+  </div>`;
+}
+function renderChatSidebar() {
+  const side = document.querySelector('.chat-side');
+  if (!side) return;
+  const searchFocused = document.activeElement && document.activeElement.id === 'chat-search';
+  const caret = searchFocused ? document.activeElement.selectionStart : 0;
+  side.outerHTML = chatSidebar();
+  if (searchFocused) {
+    const input = document.getElementById('chat-search');
+    if (input) { input.focus(); try { input.setSelectionRange(caret, caret); } catch {} }
+  }
+}
+VIEWS.chats = () => ({
+  title: 'NBChats', sub: 'Direct messages and groups. Mention someone with @name.',
+  kpis: null,
+  action: has('admin.all') ? btn('+ New group', 'chat-group', {}, 'bs') : '',
+  body: `<div class="chat-wrap">${chatSidebar()}${chatConversation()}</div>`,
+  after: () => { const box = document.getElementById('chat-msgs'); if (box) box.scrollTop = box.scrollHeight; },
+});
 async function loadChats() {
   const d = await api('/api/chats');
   const sig = JSON.stringify(d.chats);
   const changed = sig !== chatsSig;
   chatsSig = sig; CHATS = d.chats;
-  if (changed && location.hash.replace(/^#\/?/, '') === 'chats') render();
+  if (changed && location.hash.replace(/^#\/?/, '') === 'chats') renderChatSidebar();
 }
 async function openChat(id) {
   stopTyping(); clearTypingUsers();
@@ -1063,6 +1090,7 @@ async function openChat(id) {
     if (ACTIVE_CHAT !== id) return;
     CHAT_MSGS = data.messages;
     NOTIFS = NOTIFS.filter((n) => n.chat_id !== id);
+    notificationsSig = JSON.stringify(NOTIFS);
     render();
   } catch (e) { toast(e.message, true); }
 }
@@ -1086,6 +1114,7 @@ function connectRealtime() {
     sbClient = window.supabase.createClient(S.realtime.url, S.realtime.key, { auth: { persistSession: false, autoRefreshToken: false } });
     chatChannel = sbClient.channel('nb-chats');
     chatChannel
+      .on('broadcast', { event: 'state-changed' }, () => { if (ME && !location.hash.includes('chats')) refresh().catch(() => {}); })
       .on('broadcast', { event: 'chat-typing' }, (p) => receiveTyping(p.payload))
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages' }, (p) => {
         const m = p.new;
@@ -1097,7 +1126,7 @@ function connectRealtime() {
         loadChats().catch(() => {});
       })
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'notifications' }, () => {
-        if (ME) refresh().catch(() => {});
+        if (ME) loadNotifications().catch(() => {});
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'chats' }, () => loadChats().catch(() => {}))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'chat_members' }, () => loadChats().catch(() => {}))
@@ -1108,7 +1137,7 @@ function connectRealtime() {
 }
 
 const ACTIONS = {
-  logout: async () => { await api('/api/logout', { method: 'POST' }).catch(() => {}); stopTyping(); clearTypingUsers(); ME = null; S = null; notificationsReady = false; knownNotificationIds = new Set(); chatsSig = null; if (poll) clearInterval(poll); location.hash = ''; showLogin(); },
+  logout: async () => { await api('/api/logout', { method: 'POST' }).catch(() => {}); stopTyping(); clearTypingUsers(); ME = null; S = null; notificationsReady = false; knownNotificationIds = new Set(); notificationsSig = ''; chatsSig = null; if (poll) clearInterval(poll); location.hash = ''; showLogin(); },
   password: () => modal('Change password', '', `<label class="field">Current password<input class="inp" type="password" name="current" required autocomplete="current-password"></label><label class="field">New password<input class="inp" type="password" name="next" minlength="8" required autocomplete="new-password"></label>`, { onSubmit: async (fd) => { await api('/api/me/password', { method: 'POST', body: Object.fromEntries(fd) }); toast('Password changed'); } }),
   assign: (d) => {
     const r = findReq(d.r); const c = r.cand;
@@ -1206,17 +1235,31 @@ const ACTIONS = {
     modal(`Delete group: ${esc(c.name)}`, 'This deletes the group with its messages, reactions and notifications.', '<p class="muted">This cannot be undone. Are you sure?</p>', { danger: true, submitLabel: 'Delete group', onSubmit: async () => { await api(`/api/chats/${c.id}`, { method: 'DELETE' }); if (ACTIVE_CHAT === c.id) { ACTIVE_CHAT = null; CHAT_MSGS = []; } await loadChats(); render(); toast('Group deleted'); } });
   },
   'chat-send': async () => {
+    if (chatSending) return;
     const input = document.getElementById('chat-input');
     const body = (input ? input.value : UI.chatDraft || '').trim();
-    if (!body || !ACTIVE_CHAT) return;
+    const chatId = ACTIVE_CHAT;
+    if (!body) return;
+    if (!chatId) return toast('Select a chat first', true);
+    chatSending = true;
+    if (input) input.disabled = true;
     try {
-      await api(`/api/chats/${ACTIVE_CHAT}/messages`, { method: 'POST', body: { body } });
-      stopTyping();
-      UI.chatDraft = ''; UI.mentionTerm = '';
-      const data = await api(`/api/chats/${ACTIVE_CHAT}/messages`);
-      CHAT_MSGS = data.messages;
-      render();
+      const result = await api(`/api/chats/${chatId}/messages`, { method: 'POST', body: { body } });
+      if (ACTIVE_CHAT === chatId) {
+        stopTyping();
+        UI.chatDraft = ''; UI.mentionTerm = '';
+        if (input) input.value = '';
+        if (result.message && !CHAT_MSGS.some((m) => m.id === result.message.id)) CHAT_MSGS.push(result.message);
+        render();
+      }
+      loadChats().catch(() => {});
+      reloadActiveMessages();
     } catch (e) { toast(e.message, true); }
+    finally {
+      chatSending = false;
+      const current = document.getElementById('chat-input');
+      if (current) current.disabled = false;
+    }
   },
   'mention-pick': (d) => {
     const input = document.getElementById('chat-input');
@@ -1239,7 +1282,7 @@ const ACTIONS = {
     const me = S.users.find((x) => x.id === ME.id) || ME;
     modal('Settings', 'Your profile photo and account.', `<div class="acts" style="align-items:center;gap:12px">${av(me.name, 54, me.avatar_url)}<div><b>${esc(me.name)}</b><div class="muted">${esc(me.email)}</div></div></div><label class="field" style="margin-top:14px"><span>Profile photo (PFP) <span class="req">*</span></span><input class="inp" type="file" name="avatar" accept="image/*" required></label><div class="note" style="display:block">Need a new password? Use the <b>Password</b> button in the header.</div>`, { submitLabel: 'Upload photo', onSubmit: async (fd) => { const r = await api('/api/me/avatar', { method: 'POST', form: fd }); ME.avatar_url = r.avatar_url; const x = S.users.find((u) => u.id === ME.id); if (x) x.avatar_url = r.avatar_url; toast('Photo updated'); } });
   },
-  'notif-read-all': async () => { await api('/api/notifications/read-all', { method: 'POST' }).catch(() => {}); NOTIFS = []; render(); },
+  'notif-read-all': async () => { await api('/api/notifications/read-all', { method: 'POST' }).catch(() => {}); NOTIFS = []; notificationsSig = '[]'; renderNotificationBell(); },
   'pick-ext': (d) => { UI.ext = Number(d.c); render(); },
   'assign-profile': async (d) => {
     const s = document.querySelector(`[data-assign-sel="${d.c}"]`);
@@ -1371,6 +1414,11 @@ document.addEventListener('click', (e) => {
 document.addEventListener('focusout', (e) => { if (e.target.id === 'chat-input') stopTyping(); });
 document.addEventListener('pointerdown', unlockNotificationAudio);
 document.addEventListener('keydown', unlockNotificationAudio);
+document.addEventListener('keydown', (e) => {
+  if (e.target.id !== 'chat-input' || e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
+  e.preventDefault();
+  ACTIONS['chat-send']();
+});
 window.addEventListener('pagehide', stopTyping);
 document.addEventListener('change', (e) => { const f = e.target.closest('[data-filter]'); if (f) { F[f.dataset.filter] = f.value; render(); } });
 let qTimer = null, filterTimer = null, chatSearchTimer = null;
@@ -1399,7 +1447,17 @@ document.addEventListener('input', (e) => {
   if (e.target.closest('[data-guard]')) dirtyForm = true;
 });
 document.addEventListener('change', (e) => { if (e.target.id === 'member-role') filterMemberRows(e.target.closest('form')); });
-window.addEventListener('hashchange', () => { dirtyForm = false; if (location.hash.includes('chats')) loadChats().catch(() => {}); render(); });
+window.addEventListener('hashchange', () => {
+  dirtyForm = false;
+  if (location.hash.includes('chats')) {
+    loadChats().catch(() => {});
+    loadNotifications().catch(() => {});
+    reloadActiveMessages();
+  } else {
+    refresh().catch(() => {});
+  }
+  render();
+});
 document.addEventListener('click', (e) => {
   const n = e.target.closest('[data-chat]');
   if (n) { e.preventDefault(); openChat(Number(n.dataset.chat)); }
@@ -1417,10 +1475,9 @@ async function refresh() {
     do { again = false; const data = await api('/api/state');
       const sig = stateSig(data); const changed = sig !== lastSig; lastSig = sig;
       const incoming = data.notifications || [];
-      const fresh = notificationsReady ? incoming.filter((n) => !knownNotificationIds.has(n.id)) : [];
-      incoming.forEach((n) => knownNotificationIds.add(n.id));
-      S = data; NOTIFS = incoming; offset = data.now - Date.now(); if (ME && changed) render();
-      if (ME && fresh.length) { toast(notificationText(fresh[0])); playNotificationSound(); }
+      S = data; offset = data.now - Date.now();
+      updateNotifications(incoming);
+      if (ME && changed) render();
     } while (again);
   })().finally(() => { inflight = null; });
   return inflight;
@@ -1437,16 +1494,22 @@ function connect() {
   // Live updates via polling (serverless hosts have no persistent connections).
   poll = setInterval(() => {
     if (!ME) return;
-    refresh().catch(() => {});
-    if (location.hash.includes('chats')) loadChats().catch(() => {});
+    if (location.hash.includes('chats')) {
+      loadChats().catch(() => {});
+      loadNotifications().catch(() => {});
+      reloadActiveMessages();
+    } else {
+      refresh().catch(() => {});
+    }
   }, 5000);
 }
 async function startSession() {
   // Check sign-in first: a logged-out visitor should not fire a doomed /api/state request.
   const me = await api('/api/me').catch(() => null);
-  if (!me) { ME = null; notificationsReady = false; knownNotificationIds = new Set(); showLogin(); return; }
+  if (!me) { ME = null; notificationsReady = false; knownNotificationIds = new Set(); notificationsSig = ''; showLogin(); return; }
   const data = await api('/api/state');
   ME = me; S = data; offset = data.now - Date.now(); lastSig = stateSig(data); NOTIFS = data.notifications || [];
+  notificationsSig = JSON.stringify(NOTIFS);
   knownNotificationIds = new Set(NOTIFS.map((n) => n.id)); notificationsReady = true; chatsSig = null;
   render(); connect(); connectRealtime(); loadChats().catch(() => {});
 }
@@ -1454,8 +1517,13 @@ function showLogin() { modalRoot.innerHTML = ''; renderLogin(root, api, startSes
 setInterval(() => { if (ME && S && !document.hidden) render(); }, 30000);           // countdowns and 'late by' times tick on
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && ME) {
-    refresh().catch(() => {});
-    if (location.hash.includes('chats')) loadChats().catch(() => {});
+    if (location.hash.includes('chats')) {
+      loadChats().catch(() => {});
+      loadNotifications().catch(() => {});
+      reloadActiveMessages();
+    } else {
+      refresh().catch(() => {});
+    }
   }
 });
 (async () => {

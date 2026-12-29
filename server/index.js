@@ -24,9 +24,31 @@ const parsePerms = (v) => (Array.isArray(v) ? v : JSON.parse(v || '[]'));
 
 class Fail extends Error { constructor(status, msg) { super(msg); this.status = status; } }
 const fail = (status, msg) => { throw new Fail(status, msg); };
+const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const CHAT_API_PATH = /^\/api\/(chats|messages|notifications)(?:\/|$)/;
+const isChatApi = (req) => CHAT_API_PATH.test(req.path || req.url || '');
+// Reuse the existing NBChats Realtime channel for non-chat writes. Chat writes
+// already use table-level Realtime events and must not wait for this broadcast.
+async function broadcast() {
+  let timer;
+  try {
+    await Promise.race([
+      db.supabase.channel('nb-chats').httpSend('state-changed', { at: Date.now() }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Realtime broadcast timed out')), 1000);
+      }),
+    ]);
+  } catch (e) {
+    // A Realtime outage must not undo a successful database write; polling remains a fallback.
+    console.error('Realtime state broadcast failed:', e.message);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 const wrap = (fn) => async (req, res) => {
   try {
     const out = await fn(req, res);
+    if (WRITE_METHODS.has(req.method) && !isChatApi(req) && res.statusCode >= 200 && res.statusCode < 400) await broadcast();
     if (out !== undefined && !res.headersSent) res.json(out);
   } catch (e) {
     if (e instanceof Fail) return res.status(e.status).json({ error: e.message });
@@ -209,6 +231,27 @@ app.post('/api/logout', wrap(async (req, res) => {
 }));
 app.get('/api/me', wrap((req) => ({ ...publicMe(req.user), allPerms: db.PERMS })));
 
+async function notificationState(u, dir) {
+  const notifRows = await q(db.supabase.from('notifications').select('*').eq('user_id', u.id).is('read_at', null).order('id', { ascending: false }).limit(30));
+  const msgIds = [...new Set(notifRows.map((n) => n.message_id).filter(Boolean))];
+  const chatIds = [...new Set(notifRows.map((n) => n.chat_id).filter(Boolean))];
+  const [msgRows, chatRows] = await Promise.all([
+    msgIds.length ? q(db.supabase.from('messages').select('id, body').in('id', msgIds)) : [],
+    chatIds.length ? q(db.supabase.from('chats').select('id, name').in('id', chatIds)) : [],
+  ]);
+  const chatNames = new Map(chatRows.map((c) => [c.id, c.name]));
+  return notifRows.map((n) => {
+    const msg = msgRows.find((m) => m.id === n.message_id);
+    const groupAdd = msg && typeof msg.body === 'string' && msg.body.startsWith('Group created by ');
+    return {
+      ...n,
+      actor_name: (dir.find((x) => x.id === n.actor_id) || {}).name || 'Someone',
+      chat_name: chatNames.get(n.chat_id) || null,
+      preview: groupAdd ? `You were added to group ${chatNames.get(n.chat_id) || 'the group'}` : (msg && msg.body) || '',
+    };
+  });
+}
+
 // ---------- state ----------
 app.get('/api/state', wrap(async (req) => {
   const u = req.user; const now = Date.now(); const S = db.settings();
@@ -244,27 +287,12 @@ app.get('/api/state', wrap(async (req) => {
     out.logins = logins.map((l) => ({ ...l, name: names[l.user_id] || null }));
     out.online = [...new Set(sessions.map((x) => x.user_id))];
   }
-  // Unread chat notifications for the header bell (hover shows the message preview).
-  const notifRows = await q(db.supabase.from('notifications').select('*').eq('user_id', u.id).is('read_at', null).order('id', { ascending: false }).limit(30));
-  const msgIds = [...new Set(notifRows.map((n) => n.message_id).filter(Boolean))];
-  const chatIds = [...new Set(notifRows.map((n) => n.chat_id).filter(Boolean))];
-  const [msgRows, chatRows] = await Promise.all([
-    msgIds.length ? q(db.supabase.from('messages').select('id, body').in('id', msgIds)) : [],
-    chatIds.length ? q(db.supabase.from('chats').select('id, name').in('id', chatIds)) : [],
-  ]);
-  const chatNames = new Map(chatRows.map((c) => [c.id, c.name]));
-  out.notifications = notifRows.map((n) => {
-    const msg = msgRows.find((m) => m.id === n.message_id);
-    const groupAdd = msg && typeof msg.body === 'string' && msg.body.startsWith('Group created by ');
-    return {
-      ...n,
-      actor_name: (dir.find((x) => x.id === n.actor_id) || {}).name || 'Someone',
-      chat_name: chatNames.get(n.chat_id) || null,
-      preview: groupAdd ? `You were added to group ${chatNames.get(n.chat_id) || 'the group'}` : (msg && msg.body) || '',
-    };
-  });
+  out.notifications = await notificationState(u, dir);
   return out;
 }));
+app.get('/api/notifications', wrap(async (req) => ({
+  notifications: await notificationState(req.user, await directory()),
+})));
 
 const crcTable = Uint32Array.from({ length: 256 }, (_, value) => {
   let crc = value;

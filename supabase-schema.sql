@@ -68,6 +68,7 @@ create table if not exists requests (
   status        text not null default 'unassigned',
   assigned_by   bigint references users(id),
   assigned_at   bigint,
+  assignee_id   bigint references users(id),
   mm_id         bigint references users(id),
   deadline_h    integer,
   accepted_at   bigint,
@@ -113,6 +114,7 @@ create index if not exists idx_candidates_mm on candidates(mm_id);
 create index if not exists idx_candidates_tl on candidates(tl_id);
 create index if not exists idx_candidates_sr on candidates(sr_id);
 create index if not exists idx_requests_candidate on requests(candidate_id);
+create index if not exists idx_requests_assignee on requests(assignee_id);
 create index if not exists idx_events_candidate on events(candidate_id);
 
 -- Supabase Storage: create a bucket named "uploads" for resumes/documents
