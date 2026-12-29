@@ -229,6 +229,8 @@ tr.click{cursor:pointer}tr.click:hover td{background:#fafbff}
 .chat-msg{max-width:75%;padding:8px 12px;border-radius:12px;background:#eef2ff;font-size:14px}
 .chat-msg.me{align-self:flex-end;background:#2342ff;color:#fff}
 .chat-msg .meta{font-size:11px;opacity:.75;margin-bottom:2px}
+.chat-msg .chat-body{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;max-width:100%}
+.chat-expand{margin-top:6px}
 .chat-msg .time{font-size:10px;opacity:.6;margin-top:2px;text-align:right}
 .chat-compose{display:flex;gap:8px;padding:12px;border-top:1px solid #eef1f7;position:relative}
 .chat-compose .inp{flex:1}

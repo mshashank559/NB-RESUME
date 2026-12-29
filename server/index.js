@@ -231,12 +231,24 @@ app.post('/api/logout', wrap(async (req, res) => {
 }));
 app.get('/api/me', wrap((req) => ({ ...publicMe(req.user), allPerms: db.PERMS })));
 
+let messagePreviewsRpcMissing = false;
+async function messagePreviews(ids) {
+  if (!messagePreviewsRpcMissing) {
+    try {
+      return (await q(db.supabase.rpc('get_message_previews', { message_ids: ids }))) || [];
+    } catch (error) {
+      messagePreviewsRpcMissing = true;
+      console.warn('Message preview RPC unavailable; using fallback:', error.message);
+    }
+  }
+  return q(db.supabase.from('messages').select('id, body').in('id', ids));
+}
 async function notificationState(u, dir) {
   const notifRows = await q(db.supabase.from('notifications').select('*').eq('user_id', u.id).is('read_at', null).order('id', { ascending: false }).limit(30));
   const msgIds = [...new Set(notifRows.map((n) => n.message_id).filter(Boolean))];
   const chatIds = [...new Set(notifRows.map((n) => n.chat_id).filter(Boolean))];
   const [msgRows, chatRows] = await Promise.all([
-    msgIds.length ? q(db.supabase.from('messages').select('id, body').in('id', msgIds)) : [],
+    msgIds.length ? messagePreviews(msgIds) : [],
     chatIds.length ? q(db.supabase.from('chats').select('id, name').in('id', chatIds)) : [],
   ]);
   const chatNames = new Map(chatRows.map((c) => [c.id, c.name]));
@@ -247,7 +259,7 @@ async function notificationState(u, dir) {
       ...n,
       actor_name: (dir.find((x) => x.id === n.actor_id) || {}).name || 'Someone',
       chat_name: chatNames.get(n.chat_id) || null,
-      preview: groupAdd ? `You were added to group ${chatNames.get(n.chat_id) || 'the group'}` : (msg && msg.body) || '',
+      preview: groupAdd ? `You were added to group ${chatNames.get(n.chat_id) || 'the group'}` : (msg && msg.body ? msg.body.slice(0, 200) : ''),
     };
   });
 }
@@ -740,7 +752,7 @@ app.get('/api/chats', wrap(async (req) => {
       id: c.id, is_group: c.is_group, message_permission: c.message_permission || 'all',
       name: c.is_group ? c.name : (other ? other.name : 'Chat'),
       other, members,
-      last_message: last ? { body: last.body, sender_id: last.sender_id, created_at: last.created_at } : null,
+      last_message: last ? { body: String(last.body || '').slice(0, 200), sender_id: last.sender_id, created_at: last.created_at } : null,
       unread: notifRows.filter((n) => n.chat_id === c.id).length,
     };
   });
@@ -859,11 +871,16 @@ app.post('/api/chats/:id/messages', wrap(async (req) => {
   }
   const body = String(req.body.body || '').trim();
   if (!body) fail(400, 'Write a message.');
+  if (body.length > 10000) fail(400, 'Message is too long. Keep it under 10,000 characters.');
   const msg = await q(db.supabase.from('messages').insert({ chat_id: chat.id, sender_id: u.id, body, created_at: Date.now() }).select().single());
-  // @mentions: match active users by their full name, e.g. "@Shivam Barot"
-  const { data: people } = await db.supabase.from('users').select('id, name').eq('active', true);
-  const lower = body.toLowerCase();
-  const mentioned = (people || []).filter((p) => lower.includes('@' + p.name.toLowerCase())).map((p) => p.id).filter((id) => id !== u.id);
+  // @mentions: match active users by their full name, e.g. "@Shivam Barot".
+  // Avoid a users query and a full-text scan for ordinary long messages.
+  let mentioned = [];
+  if (body.includes('@')) {
+    const { data: people } = await db.supabase.from('users').select('id, name').eq('active', true);
+    const lower = body.toLowerCase();
+    mentioned = (people || []).filter((p) => lower.includes('@' + p.name.toLowerCase())).map((p) => p.id).filter((id) => id !== u.id);
+  }
   if (mentioned.length) {
     await q(db.supabase.from('message_mentions').insert(mentioned.map((id) => ({ message_id: msg.id, user_id: id }))));
   }

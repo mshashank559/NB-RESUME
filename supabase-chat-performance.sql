@@ -9,7 +9,7 @@ create index if not exists idx_notifications_user_chat_unread
   on notifications(user_id, chat_id, id)
   where read_at is null;
 
--- Return only the latest message for each requested chat.
+-- Return only the latest message preview for each requested chat.
 -- The existing idx_messages_chat (chat_id, id) index supports this query.
 create or replace function public.get_chat_last_messages(chat_ids bigint[])
 returns table (
@@ -23,7 +23,7 @@ language sql
 stable
 as $$
   select distinct on (m.chat_id)
-    m.chat_id, m.id, m.sender_id, m.body, m.created_at
+    m.chat_id, m.id, m.sender_id, left(m.body, 200), m.created_at
   from public.messages m
   where m.chat_id = any(chat_ids)
   order by m.chat_id, m.id desc;
@@ -31,6 +31,23 @@ $$;
 
 revoke all on function public.get_chat_last_messages(bigint[]) from public, anon, authenticated;
 grant execute on function public.get_chat_last_messages(bigint[]) to service_role;
+
+-- Notification previews use the same bounded payload without sending full bodies.
+create or replace function public.get_message_previews(message_ids bigint[])
+returns table (
+  id bigint,
+  body text
+)
+language sql
+stable
+as $$
+  select m.id, left(m.body, 200)
+  from public.messages m
+  where m.id = any(message_ids);
+$$;
+
+revoke all on function public.get_message_previews(bigint[]) from public, anon, authenticated;
+grant execute on function public.get_message_previews(bigint[]) to service_role;
 
 -- Ask PostgREST to refresh its schema cache after creating the function.
 notify pgrst, 'reload schema';

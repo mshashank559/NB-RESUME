@@ -12,6 +12,7 @@ let CHATS = [], CHAT_MSGS = [], ACTIVE_CHAT = null, NOTIFS = [], sbClient = null
 let chatsSig = null, knownNotificationIds = new Set(), notificationsReady = false, notificationsSig = '';
 let chatSending = false;
 let chatMessagesLoaded = false, chatHasOlder = false, chatHasNewer = false, chatPageLoading = false;
+const expandedChatMessages = new Set();
 const TYPING = new Map();
 let typingTimer = null, typingActive = false;
 
@@ -891,13 +892,18 @@ function seenTicks(m) {
 function chatMsgHtml(m) {
   const mine = m.sender_id === ME.id;
   const sender = m.sender || S.users.find((x) => x.id === m.sender_id) || {};
+  const body = String(m.body || '');
+  const isLong = body.length > 2000;
+  const expanded = expandedChatMessages.has(m.id);
+  const visible = isLong && !expanded ? body.slice(0, 2000) : body;
   const grouped = {};
   (m.reactions || []).forEach((r) => {
     if (!grouped[r.emoji]) grouped[r.emoji] = { count: 0, mine: false };
     grouped[r.emoji].count++; if (r.user_id === ME.id) grouped[r.emoji].mine = true;
   });
   const chips = Object.entries(grouped).map(([emoji, g]) => `<button class="reaction ${g.mine ? 'mine' : ''}" data-act="reaction" data-id="${m.id}" data-emoji="${emoji}" title="Toggle reaction">${emoji} ${g.count}</button>`).join('');
-  return `<div class="chat-msg ${mine ? 'me' : ''}"><div class="meta">${mine ? 'You' : esc(sender.name || 'User')}</div><div>${esc(m.body)}</div>${chips ? `<div class="reactions">${chips}</div>` : ''}<div class="time">${when(m.created_at)} ${mine ? seenTicks(m) : ''}</div><div class="react-tools">${REACTION_EMOJIS.map((e) => `<button data-act="reaction" data-id="${m.id}" data-emoji="${e}" title="React">${e}</button>`).join('')}</div></div>`;
+  const expand = isLong ? `<button class="btn bs chat-expand" data-act="chat-expand" data-id="${m.id}">${expanded ? 'Show less' : 'Show more'}</button>` : '';
+  return `<div class="chat-msg ${mine ? 'me' : ''}"><div class="meta">${mine ? 'You' : esc(sender.name || 'User')}</div><div class="chat-body">${esc(visible)}</div>${expand}${chips ? `<div class="reactions">${chips}</div>` : ''}<div class="time">${when(m.created_at)} ${mine ? seenTicks(m) : ''}</div><div class="react-tools">${REACTION_EMOJIS.map((e) => `<button data-act="reaction" data-id="${m.id}" data-emoji="${e}" title="React">${e}</button>`).join('')}</div></div>`;
 }
 function chatRow(c) {
   const p = c.is_group ? null : c.other;
@@ -1042,7 +1048,7 @@ function chatConversation() {
     || (c.message_permission === 'admins' && (has('admin.all') || has('desk.manage')))
     || (c.message_permission === 'custom' && meMember && meMember.can_post !== false);
   const compose = canPost
-    ? `<div class="chat-compose"><input id="chat-input" class="inp" placeholder="Write a message... use @name to mention" value="${esc(UI.chatDraft || '')}" autocomplete="off">${btn('Send', 'chat-send', {}, 'bp')}</div>`
+    ? `<div class="chat-compose"><input id="chat-input" class="inp" placeholder="Write a message... use @name to mention" value="${esc(UI.chatDraft || '')}" autocomplete="off" maxlength="10000">${btn('Send', 'chat-send', {}, 'bp')}</div>`
     : `<div class="chat-compose"><span class="muted">You do not have permission to send messages in this group.</span></div>`;
   return `<div class="chat-main">
     <div class="chat-head">${head}</div>
@@ -1096,6 +1102,7 @@ async function openChat(id) {
   stopTyping(); clearTypingUsers();
   ACTIVE_CHAT = id; UI.chatDraft = ''; UI.mentionTerm = ''; CHAT_MSGS = []; msgReloadSig = null;
   chatMessagesLoaded = false; chatHasOlder = false; chatHasNewer = false; chatPageLoading = false;
+  expandedChatMessages.clear();
   if (location.hash.replace(/^#\/?/, '') !== 'chats') location.hash = '#/chats'; else render();
   try {
     const [data] = await Promise.all([
@@ -1271,6 +1278,11 @@ const ACTIONS = {
   'chat-group': () => {
     const people = S.users.filter((u) => u.active && u.id !== ME.id);
     modal('New group', 'Only Admin can create groups. Pick at least one member.', `<label class="field"><span>Group name <span class="req">*</span></span><input class="inp" name="name" required></label><label class="field" style="margin-top:10px"><span>Who can send messages?</span><select class="sel" name="message_permission"><option value="all">Everyone in the group</option><option value="admins">Only Admin and Manager</option><option value="custom">Specific users (choose later in Group settings)</option></select></label>${memberFilterUI(people)}<div class="kl" style="margin:10px 0 6px">Members</div><div class="list">${people.map((u) => `<label class="perm" data-member-row data-name="${esc(u.name)}" data-email="${esc(u.email)}" data-role="${esc(u.role || 'No role')}"><input type="checkbox" name="member_ids" value="${u.id}"><div>${av(u.name, 30, u.avatar_url)} <b>${esc(u.name)}</b><small>${esc(u.email)}</small></div></label>`).join('')}</div>`, { onSubmit: async (fd) => { const r = await api('/api/chats/group', { method: 'POST', body: { name: fd.get('name'), message_permission: fd.get('message_permission'), member_ids: fd.getAll('member_ids').map(Number) } }); await loadChats(); await openChat(r.chat_id); toast('Group created'); } });
+  },
+  'chat-expand': (d) => {
+    const id = Number(d.id);
+    if (expandedChatMessages.has(id)) expandedChatMessages.delete(id); else expandedChatMessages.add(id);
+    renderChatMessages();
   },
   reaction: async (d) => {
     try {
