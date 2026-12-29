@@ -918,7 +918,7 @@ function chatRow(c) {
     ? `<div class="av" style="width:38px;height:38px;background:#e0e7ff;color:#3730a3;display:flex;align-items:center;justify-content:center;font-weight:700">G</div>`
     : av(p ? p.name : '?', 38, p && p.avatar_url);
   const last = c.last_message ? c.last_message.body : 'No messages yet';
-  return `<button class="chat-row ${ACTIVE_CHAT === c.id ? 'on' : ''}" data-act="chat-open" data-id="${c.id}">${avatar}<div class="cm"><b>${esc(c.name)}${c.unread ? ` <span class="tag" style="background:#dc2626;color:#fff">${c.unread}</span>` : ''}</b><span>${esc(last.slice(0, 60))}</span></div></button>`;
+  return `<button class="chat-row ${ACTIVE_CHAT === c.id ? 'on' : ''}" data-act="chat-open" data-id="${c.id}">${avatar}<div class="cm"><b>${esc(c.name)}${c.unread ? ` <span class="chat-unread">${c.unread}</span>` : ''}</b><span>${esc(last.slice(0, 60))}</span></div></button>`;
 }
 function typingPeople(chatId) {
   if (!ME || !S) return [];
