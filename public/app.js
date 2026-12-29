@@ -11,6 +11,7 @@ let Q = '';     // header search
 let CHATS = [], CHAT_MSGS = [], ACTIVE_CHAT = null, NOTIFS = [], sbClient = null, chatChannel = null;
 let chatsSig = null, knownNotificationIds = new Set(), notificationsReady = false, notificationsSig = '';
 let chatSending = false;
+let chatMessagesLoaded = false, chatHasOlder = false, chatHasNewer = false, chatPageLoading = false;
 const TYPING = new Map();
 let typingTimer = null, typingActive = false;
 
@@ -866,7 +867,6 @@ function modal(title, sub, body, { wide, onSubmit, submitLabel = 'Save', danger,
     e.preventDefault(); const b = f.querySelector('[type=submit]'); b.disabled = true;
     try { await onSubmit(new FormData(f), f); closeModal(); await refresh(); } catch (ex) { f.querySelector('#merr').textContent = ex.message; b.disabled = false; }
   });
-  bindDrops(f);
   setTimeout(() => f.querySelector('input:not([type=hidden]),select,textarea')?.focus(), 50);
   return f;
 }
@@ -1019,7 +1019,8 @@ function updateMentionDrop() {
   if (!drop) compose.appendChild(el);
 }
 function chatMessagesHtml() {
-  return CHAT_MSGS.map(chatMsgHtml).join('') || empty('No messages yet. Say hello!');
+  const controls = `${chatHasOlder ? btn('Load earlier', 'chat-load-earlier', {}, 'bs') : ''}${chatHasNewer ? btn('New messages', 'chat-load-newer', {}, 'bs') : ''}`;
+  return `${controls ? `<div class="acts chat-page-actions">${controls}</div>` : ''}${CHAT_MSGS.map(chatMsgHtml).join('') || empty('No messages yet. Say hello!')}`;
 }
 function renderChatMessages() {
   const box = document.getElementById('chat-msgs');
@@ -1050,16 +1051,18 @@ function chatConversation() {
     ${compose}
   </div>`;
 }
+const CHAT_SIDEBAR_LIMIT = 50;
 function chatSidebar() {
   const q = (UI.chatSearch || '').toLowerCase();
   const people = S.users.filter((u) => u.active && u.id !== ME.id)
     .filter((u) => !q || (u.name + ' ' + u.email).toLowerCase().includes(q))
-    .sort((a, b) => a.name.localeCompare(b.name));
-  const groups = CHATS.filter((c) => c.is_group);
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .slice(0, CHAT_SIDEBAR_LIMIT);
+  const groups = CHATS.filter((c) => c.is_group && (!q || String(c.name || '').toLowerCase().includes(q))).slice(0, CHAT_SIDEBAR_LIMIT);
   const userRow = (u) => `<button class="chat-row" data-act="chat-direct" data-user="${u.id}">${av(u.name, 34, u.avatar_url)}<div class="cm"><b>${esc(u.name)}</b><span>${esc(u.email)}</span></div></button>`;
   return `<div class="chat-side">
-    <input id="chat-search" class="inp" placeholder="Search name or email..." value="${esc(UI.chatSearch || '')}" autocomplete="off">
-    ${groups.length && !q ? `<div class="kl" style="margin:4px 2px">Groups</div><div class="chat-list">${groups.map(chatRow).join('')}</div>` : ''}
+    <input id="chat-search" class="inp" placeholder="Search groups, name or email..." value="${esc(UI.chatSearch || '')}" autocomplete="off">
+    ${groups.length ? `<div class="kl" style="margin:4px 2px">Groups</div><div class="chat-list">${groups.map(chatRow).join('')}</div>` : ''}
     <div class="kl" style="margin:4px 2px">${q ? 'Matching users' : 'Users A–Z'}</div>
     <div class="chat-list">${people.map(userRow).join('') || empty('No users found.')}</div>
   </div>`;
@@ -1092,14 +1095,17 @@ async function loadChats() {
 async function openChat(id) {
   stopTyping(); clearTypingUsers();
   ACTIVE_CHAT = id; UI.chatDraft = ''; UI.mentionTerm = ''; CHAT_MSGS = []; msgReloadSig = null;
+  chatMessagesLoaded = false; chatHasOlder = false; chatHasNewer = false; chatPageLoading = false;
   if (location.hash.replace(/^#\/?/, '') !== 'chats') location.hash = '#/chats'; else render();
   try {
     const [data] = await Promise.all([
-      api(`/api/chats/${id}/messages`),
+      api(`/api/chats/${id}/messages?limit=100`),
       api(`/api/chats/${id}/read`, { method: 'POST' }).catch(() => {}),
     ]);
     if (ACTIVE_CHAT !== id) return;
     CHAT_MSGS = data.messages;
+    chatHasOlder = Boolean(data.has_older); chatHasNewer = Boolean(data.has_newer);
+    chatMessagesLoaded = true; msgReloadSig = JSON.stringify(CHAT_MSGS);
     NOTIFS = NOTIFS.filter((n) => n.chat_id !== id);
     notificationsSig = JSON.stringify(NOTIFS);
     render();
@@ -1108,34 +1114,54 @@ async function openChat(id) {
 let msgReloadTimer = null, msgReloadSig = null;
 function reloadActiveMessages(full = false) {
   const chatId = ACTIVE_CHAT;
-  if (!chatId || !location.hash.includes('chats')) return;
+  if (!chatId || !chatMessagesLoaded || chatPageLoading || !location.hash.includes('chats')) return;
+  if (!full && chatHasNewer) return;
   clearTimeout(msgReloadTimer);
   msgReloadTimer = setTimeout(async () => {
     try {
-      const afterId = !full && CHAT_MSGS.length ? CHAT_MSGS[CHAT_MSGS.length - 1].id : null;
-      const query = afterId ? `?after_id=${encodeURIComponent(afterId)}&limit=100` : '';
+      const firstId = CHAT_MSGS[0] && CHAT_MSGS[0].id;
+      const lastId = CHAT_MSGS[CHAT_MSGS.length - 1] && CHAT_MSGS[CHAT_MSGS.length - 1].id;
+      let query = '?limit=100';
+      if (full && firstId && lastId) query = `?from_id=${encodeURIComponent(firstId)}&to_id=${encodeURIComponent(lastId)}&limit=100`;
+      else if (!full && lastId) query = `?after_id=${encodeURIComponent(lastId)}&limit=100`;
       const d = await api(`/api/chats/${chatId}/messages${query}`);
-      if (ACTIVE_CHAT !== chatId || !location.hash.includes('chats')) return;
-      if (afterId) {
+      if (ACTIVE_CHAT !== chatId || !chatMessagesLoaded || chatPageLoading || !location.hash.includes('chats')) return;
+      if (!full && chatHasNewer) return;
+      if (!full && lastId) {
         if (!d.messages.length) return;
         const known = new Set(CHAT_MSGS.map((m) => m.id));
         const incoming = d.messages.filter((m) => !known.has(m.id));
-        if (!incoming.length) { if (d.has_more) reloadActiveMessages(); return; }
+        if (!incoming.length) { if (d.has_newer) reloadActiveMessages(); return; }
         CHAT_MSGS = [...CHAT_MSGS, ...incoming].sort((a, b) => a.id - b.id);
+        if (CHAT_MSGS.length > 100) { CHAT_MSGS = CHAT_MSGS.slice(-100); chatHasOlder = true; }
+        chatHasNewer = false;
         msgReloadSig = JSON.stringify(CHAT_MSGS);
         renderChatMessages();
-        if (d.has_more) reloadActiveMessages();
+        if (d.has_newer) reloadActiveMessages();
         return;
       }
+      const hadMessages = CHAT_MSGS.length > 0;
       const merged = new Map(CHAT_MSGS.map((m) => [m.id, m]));
       d.messages.forEach((m) => merged.set(m.id, m));
       const next = [...merged.values()].sort((a, b) => a.id - b.id);
-      const sig = JSON.stringify(next);
+      CHAT_MSGS = next.length > 100 ? next.slice(-100) : next;
+      if (next.length > 100) chatHasOlder = true;
+      if (!hadMessages) { chatHasOlder = Boolean(d.has_older); chatHasNewer = Boolean(d.has_newer); }
+      const sig = JSON.stringify(CHAT_MSGS);
       const changed = sig !== msgReloadSig;
-      msgReloadSig = sig; CHAT_MSGS = next;
+      msgReloadSig = sig;
       if (changed) renderChatMessages();
     } catch {}
   }, 300);
+}
+let chatsReloadTimer = null, notificationsReloadTimer = null;
+function scheduleChatListRefresh() {
+  clearTimeout(chatsReloadTimer);
+  chatsReloadTimer = setTimeout(() => loadChats().catch(() => {}), 250);
+}
+function scheduleNotificationsRefresh() {
+  clearTimeout(notificationsReloadTimer);
+  notificationsReloadTimer = setTimeout(() => loadNotifications().catch(() => {}), 200);
 }
 function connectRealtime() {
   if (!window.supabase || !S.realtime || !S.realtime.url || !S.realtime.key) return;
@@ -1149,18 +1175,18 @@ function connectRealtime() {
       .on('broadcast', { event: 'chat-typing' }, (p) => receiveTyping(p.payload))
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages' }, (p) => {
         const m = p.new;
-        if (ME && ACTIVE_CHAT === m.chat_id && location.hash.includes('chats') && !CHAT_MSGS.some((x) => x.id === m.id)) {
+        if (ME && ACTIVE_CHAT === m.chat_id && location.hash.includes('chats') && chatMessagesLoaded && !chatHasNewer && !CHAT_MSGS.some((x) => x.id === m.id)) {
           CHAT_MSGS.push(m);
-          const box = document.getElementById('chat-msgs');
-          if (box) { box.insertAdjacentHTML('beforeend', chatMsgHtml(m)); box.scrollTop = box.scrollHeight; }
+          if (CHAT_MSGS.length > 100) { CHAT_MSGS = CHAT_MSGS.slice(-100); chatHasOlder = true; }
+          renderChatMessages();
         }
-        loadChats().catch(() => {});
+        scheduleChatListRefresh();
       })
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'notifications' }, () => {
-        if (ME) loadNotifications().catch(() => {});
+        if (ME) scheduleNotificationsRefresh();
       })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'chats' }, () => loadChats().catch(() => {}))
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'chat_members' }, () => loadChats().catch(() => {}))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'chats' }, scheduleChatListRefresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'chat_members' }, scheduleChatListRefresh)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'message_reactions' }, () => reloadActiveMessages(true))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'message_reads' }, () => reloadActiveMessages(true))
       .subscribe();
@@ -1248,11 +1274,9 @@ const ACTIONS = {
   },
   reaction: async (d) => {
     try {
-      await api(`/api/messages/${Number(d.id)}/reactions`, { method: 'POST', body: { emoji: d.emoji } });
-      if (!ACTIVE_CHAT) return;
-      const data = await api(`/api/chats/${ACTIVE_CHAT}/messages`);
-      CHAT_MSGS = data.messages;
-      render();
+      const result = await api(`/api/messages/${Number(d.id)}/reactions`, { method: 'POST', body: { emoji: d.emoji } });
+      const message = CHAT_MSGS.find((m) => m.id === Number(d.id));
+      if (message) { message.reactions = result.reactions || []; renderChatMessages(); }
     } catch (e) { toast(e.message, true); }
   },
   'chat-group-settings': (d) => {
@@ -1264,6 +1288,39 @@ const ACTIONS = {
   'chat-group-delete': (d) => {
     const c = CHATS.find((x) => x.id === Number(d.id)); if (!c) return;
     modal(`Delete group: ${esc(c.name)}`, 'This deletes the group with its messages, reactions and notifications.', '<p class="muted">This cannot be undone. Are you sure?</p>', { danger: true, submitLabel: 'Delete group', onSubmit: async () => { await api(`/api/chats/${c.id}`, { method: 'DELETE' }); if (ACTIVE_CHAT === c.id) { ACTIVE_CHAT = null; CHAT_MSGS = []; } await loadChats(); render(); toast('Group deleted'); } });
+  },
+  'chat-load-earlier': async () => {
+    const chatId = ACTIVE_CHAT;
+    if (!chatId || !chatHasOlder || chatPageLoading || !CHAT_MSGS.length) return;
+    const beforeId = CHAT_MSGS[0].id;
+    chatPageLoading = true;
+    try {
+      const data = await api(`/api/chats/${chatId}/messages?before_id=${encodeURIComponent(beforeId)}&limit=100`);
+      if (ACTIVE_CHAT !== chatId) return;
+      CHAT_MSGS = data.messages;
+      chatHasOlder = Boolean(data.has_older); chatHasNewer = true;
+      msgReloadSig = JSON.stringify(CHAT_MSGS);
+      renderChatMessages();
+      const box = document.getElementById('chat-msgs'); if (box) box.scrollTop = 0;
+    } catch (e) { toast(e.message, true); }
+    finally { chatPageLoading = false; }
+  },
+  'chat-load-newer': async () => {
+    const chatId = ACTIVE_CHAT;
+    if (!chatId || !chatHasNewer || chatPageLoading || !CHAT_MSGS.length) return;
+    const afterId = CHAT_MSGS[CHAT_MSGS.length - 1].id;
+    chatPageLoading = true;
+    try {
+      const data = await api(`/api/chats/${chatId}/messages?after_id=${encodeURIComponent(afterId)}&limit=100`);
+      if (ACTIVE_CHAT !== chatId) return;
+      if (!data.messages.length) { chatHasNewer = false; renderChatMessages(); return; }
+      CHAT_MSGS = data.messages;
+      chatHasOlder = true; chatHasNewer = Boolean(data.has_newer);
+      msgReloadSig = JSON.stringify(CHAT_MSGS);
+      renderChatMessages();
+      const box = document.getElementById('chat-msgs'); if (box) box.scrollTop = box.scrollHeight;
+    } catch (e) { toast(e.message, true); }
+    finally { chatPageLoading = false; }
   },
   'chat-send': async () => {
     if (chatSending) return;
@@ -1280,9 +1337,14 @@ const ACTIONS = {
         stopTyping();
         UI.chatDraft = ''; UI.mentionTerm = '';
         if (input) input.value = '';
-        if (result.message && !CHAT_MSGS.some((m) => m.id === result.message.id)) CHAT_MSGS.push(result.message);
-        updateMentionDrop();
-        renderChatMessages();
+        if (chatHasNewer) {
+          await openChat(chatId);
+        } else {
+          if (result.message && !CHAT_MSGS.some((m) => m.id === result.message.id)) CHAT_MSGS.push(result.message);
+          if (CHAT_MSGS.length > 100) { CHAT_MSGS = CHAT_MSGS.slice(-100); chatHasOlder = true; }
+          updateMentionDrop();
+          renderChatMessages();
+        }
       }
       loadChats().catch(() => {});
       reloadActiveMessages();
@@ -1425,16 +1487,29 @@ const ACTIONS = {
 };
 
 // ============ events ============
-function resetDrop(z) { z.classList.remove('ok'); z.querySelector('.dn').textContent = z.dataset.hint || 'Browse'; }
-function bindDrops(scope) {
-  scope.querySelectorAll('[data-drop]').forEach((z) => {
-    const inp = z.querySelector('input[type=file]'); z.dataset.hint = z.querySelector('.dn').textContent;
-    inp.addEventListener('change', () => { const f = inp.files[0]; z.classList.toggle('ok', !!f); z.querySelector('.dn').textContent = f ? `${f.name} · ${Math.ceil(f.size / 1024)} KB` : z.dataset.hint; });
-    z.addEventListener('dragover', (e) => { e.preventDefault(); z.style.borderColor = '#2342ff'; });
-    z.addEventListener('dragleave', () => { z.style.borderColor = ''; });
-    z.addEventListener('drop', (e) => { e.preventDefault(); z.style.borderColor = ''; if (e.dataTransfer.files.length) { inp.files = e.dataTransfer.files; inp.dispatchEvent(new Event('change', { bubbles: true })); } });
-  });
-}
+function resetDrop(z) { if (!z.dataset.hint) z.dataset.hint = z.querySelector('.dn').textContent; z.classList.remove('ok'); z.querySelector('.dn').textContent = z.dataset.hint; }
+const eventDropZone = (e) => e.target.closest && e.target.closest('[data-drop]');
+document.addEventListener('change', (e) => {
+  const z = eventDropZone(e); if (!z) return;
+  const inp = z.querySelector('input[type=file]'); if (!inp) return;
+  if (!z.dataset.hint) z.dataset.hint = z.querySelector('.dn').textContent;
+  const f = inp.files[0];
+  z.classList.toggle('ok', !!f);
+  z.querySelector('.dn').textContent = f ? `${f.name} · ${Math.ceil(f.size / 1024)} KB` : z.dataset.hint;
+});
+document.addEventListener('dragover', (e) => {
+  const z = eventDropZone(e); if (!z) return;
+  e.preventDefault(); z.style.borderColor = '#2342ff';
+});
+document.addEventListener('dragleave', (e) => {
+  const z = eventDropZone(e); if (z) z.style.borderColor = '';
+});
+document.addEventListener('drop', (e) => {
+  const z = eventDropZone(e); if (!z) return;
+  e.preventDefault(); z.style.borderColor = '';
+  const inp = z.querySelector('input[type=file]');
+  if (inp && e.dataTransfer.files.length) { inp.files = e.dataTransfer.files; inp.dispatchEvent(new Event('change', { bubbles: true })); }
+});
 document.addEventListener('click', (e) => {
   const a = e.target.closest('[data-act]');
   if (a && ACTIONS[a.dataset.act]) { e.preventDefault(); ACTIONS[a.dataset.act](a.dataset); return; }
@@ -1494,11 +1569,10 @@ document.addEventListener('click', (e) => {
   const n = e.target.closest('[data-chat]');
   if (n) { e.preventDefault(); openChat(Number(n.dataset.chat)); }
 });
-new MutationObserver(() => bindDrops(root)).observe(root, { childList: true });
 
 // ============ boot & live updates ============
 function canRenderNow() { return true; }
-let inflight = null, again = false, lastSig = '';
+let inflight = null, again = false, lastSig = '', chatPollTick = 0;
 // `now` ticks every poll; everything else only changes when the data really changes
 const stateSig = (data) => JSON.stringify({ ...data, now: 0 });
 async function refresh() {
@@ -1523,14 +1597,18 @@ function notifyPending() {
 }
 function connect() {
   if (poll) clearInterval(poll);
-  // Live updates via polling (serverless hosts have no persistent connections).
+  chatPollTick = 0;
+  // Realtime is primary; chat fallback polling runs every 15 seconds.
   poll = setInterval(() => {
     if (!ME) return;
     if (location.hash.includes('chats')) {
+      chatPollTick++;
+      if (chatPollTick % 3 !== 0) return;
       loadChats().catch(() => {});
       loadNotifications().catch(() => {});
       reloadActiveMessages();
     } else {
+      chatPollTick = 0;
       refresh().catch(() => {});
     }
   }, 5000);
@@ -1546,7 +1624,7 @@ async function startSession() {
   render(); connect(); connectRealtime(); loadChats().catch(() => {});
 }
 function showLogin() { modalRoot.innerHTML = ''; renderLogin(root, api, startSession); }
-setInterval(() => { if (ME && S && !document.hidden) render(); }, 30000);           // countdowns and 'late by' times tick on
+setInterval(() => { if (ME && S && !document.hidden && !location.hash.includes('chats')) render(); }, 30000);           // countdowns on non-chat screens only
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && ME) {
     if (location.hash.includes('chats')) {

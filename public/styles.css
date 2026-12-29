@@ -176,20 +176,14 @@ tr.click{cursor:pointer}tr.click:hover td{background:#fafbff}
 @keyframes fade{from{opacity:0}}
 @keyframes pop{from{opacity:0;transform:translateY(8px) scale(.98)}}
 .live{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--green);font-weight:600}
-.live i{width:8px;height:8px;border-radius:50%;background:var(--green);box-shadow:0 0 0 0 rgba(22,163,74,.5);animation:pulse 2s infinite}
-@keyframes pulse{70%{box-shadow:0 0 0 8px rgba(22,163,74,0)}100%{box-shadow:0 0 0 0 rgba(22,163,74,0)}}
+.live i{width:8px;height:8px;border-radius:50%;background:var(--green)}
 @media (max-width:640px){.top,main{padding-left:16px;padding-right:16px}.title h1{font-size:30px}.dockwrap{position:static}}
 
 /* ================= LOGIN ================= */
 .lg{position:fixed;inset:0;overflow:hidden;color:#fff;font-family:Inter,sans-serif;background:radial-gradient(900px 700px at 32% 48%,#0b1170 0%,#050824 55%,#03040f 100%)}
 .lg::after{content:"";position:absolute;inset:0;pointer-events:none;opacity:.07;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence baseFrequency='.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E")}
-.lg-canvas{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:crosshair}
 .lg-cap{position:absolute;left:32px;bottom:28px;z-index:2;display:flex;align-items:center;gap:10px;font-family:'Space Mono',ui-monospace,monospace;font-size:11px;letter-spacing:.24em;text-transform:uppercase;color:#8d98d8;pointer-events:none}
-.lg-ping{width:8px;height:8px;border-radius:50%;background:#7c8cff;box-shadow:0 0 0 0 rgba(124,140,255,.6);animation:ping 1.8s infinite}
-@keyframes ping{70%{box-shadow:0 0 0 12px rgba(124,140,255,0)}100%{box-shadow:0 0 0 0 rgba(124,140,255,0)}}
-.lp{position:absolute;top:0;right:0;bottom:0;width:min(520px,40vw);z-index:3;display:flex;flex-direction:column;justify-content:space-between;gap:28px;padding:48px 56px;background:linear-gradient(180deg,rgba(14,18,72,.55),rgba(6,8,34,.78));backdrop-filter:blur(26px) saturate(140%);-webkit-backdrop-filter:blur(26px) saturate(140%);box-shadow:-40px 0 120px rgba(0,0,0,.45);animation:slidein 1s .35s cubic-bezier(.2,.8,.2,1) both;overflow-y:auto}
-.lp::before{content:"";position:absolute;left:0;top:0;bottom:0;width:1px;background:linear-gradient(180deg,transparent,#5b6cff 30%,#c3cbff 50%,#5b6cff 70%,transparent);background-size:100% 220%;animation:beam 4s linear infinite}
-@keyframes beam{from{background-position:0 100%}to{background-position:0 -120%}}
+.lp{position:absolute;top:0;right:0;bottom:0;width:min(520px,40vw);z-index:3;display:flex;flex-direction:column;justify-content:space-between;gap:28px;padding:48px 56px;background:linear-gradient(180deg,rgba(14,18,72,.55),rgba(6,8,34,.78));box-shadow:-40px 0 120px rgba(0,0,0,.45);animation:slidein 1s .35s cubic-bezier(.2,.8,.2,1) both;overflow-y:auto}
 @keyframes slidein{from{transform:translateX(60px);opacity:0}}
 .lp-logo{width:min(300px,100%);height:auto;display:block}
 .lp-form{display:flex;flex-direction:column;width:100%;max-width:400px}
@@ -209,8 +203,6 @@ tr.click{cursor:pointer}tr.click:hover td{background:#fafbff}
 .lp-btn svg{transition:transform .2s}
 .lp-btn:hover{transform:translateY(-2px);box-shadow:0 22px 54px rgba(91,108,255,.6)}
 .lp-btn:hover svg{transform:translateX(4px)}
-.lp-btn::after{content:"";position:absolute;top:0;left:-60%;width:40%;height:100%;background:linear-gradient(100deg,transparent,rgba(91,108,255,.3),transparent);animation:shine 2.8s infinite}
-@keyframes shine{to{left:130%}}
 .lp-btn:disabled{opacity:.75;cursor:progress}
 .lp-err{min-height:20px;margin-top:14px;font-size:13px;color:#ffb4b4}
 .lp-foot{font-size:12px;line-height:1.7;color:#7d88c4}

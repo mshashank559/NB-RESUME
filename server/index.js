@@ -711,7 +711,10 @@ async function chatLastMessages(ids) {
       console.warn('Chat last-message RPC unavailable; using fallback:', error.message);
     }
   }
-  return q(db.supabase.from('messages').select('id, chat_id, sender_id, body, created_at').in('chat_id', ids).order('id', { ascending: false }).limit(500));
+  return Promise.all(ids.map(async (chatId) => {
+    const rows = await q(db.supabase.from('messages').select('id, chat_id, sender_id, body, created_at').eq('chat_id', chatId).order('id', { ascending: false }).limit(1));
+    return rows[0] || null;
+  })).then((rows) => rows.filter(Boolean));
 }
 
 app.get('/api/chats', wrap(async (req) => {
@@ -788,17 +791,40 @@ app.post('/api/chats/group', wrap(async (req) => {
 app.get('/api/chats/:id/messages', wrap(async (req) => {
   const u = req.user;
   await requireChatMember(u, Number(req.params.id));
-  const afterId = Number(req.query.after_id || 0);
-  if (req.query.after_id && (!Number.isSafeInteger(afterId) || afterId <= 0)) fail(400, 'Invalid after_id.');
-  const requestedLimit = Number(req.query.limit || 500);
+  const readId = (name) => {
+    if (req.query[name] === undefined || req.query[name] === '') return null;
+    const value = Number(req.query[name]);
+    if (!Number.isSafeInteger(value) || value <= 0) fail(400, `Invalid ${name}.`);
+    return value;
+  };
+  const afterId = readId('after_id'), beforeId = readId('before_id');
+  const fromId = readId('from_id'), toId = readId('to_id');
+  if ([afterId, beforeId, fromId || toId].filter(Boolean).length > 1) fail(400, 'Use one message pagination mode.');
+  if (fromId && toId && fromId > toId) fail(400, 'Invalid message range.');
+  const requestedLimit = Number(req.query.limit || 100);
   if (!Number.isSafeInteger(requestedLimit) || requestedLimit < 1) fail(400, 'Invalid limit.');
-  const limit = Math.min(requestedLimit, 500);
+  const limit = Math.min(requestedLimit, 100);
   let messageQuery = db.supabase.from('messages').select('*').eq('chat_id', req.params.id);
+  let reverseRows = false;
   if (afterId) messageQuery = messageQuery.gt('id', afterId).order('id').limit(limit + 1);
-  else messageQuery = messageQuery.order('id').limit(limit);
+  else if (beforeId) {
+    messageQuery = messageQuery.lt('id', beforeId).order('id', { ascending: false }).limit(limit + 1);
+    reverseRows = true;
+  } else if (fromId || toId) {
+    if (fromId) messageQuery = messageQuery.gte('id', fromId);
+    if (toId) messageQuery = messageQuery.lte('id', toId);
+    messageQuery = messageQuery.order('id').limit(limit);
+  } else {
+    messageQuery = messageQuery.order('id', { ascending: false }).limit(limit + 1);
+    reverseRows = true;
+  }
   const [rowResult, dir] = await Promise.all([q(messageQuery), directory()]);
-  const hasMore = Boolean(afterId && rowResult.length > limit);
-  const rows = afterId ? rowResult.slice(0, limit) : rowResult;
+  const hasMore = rowResult.length > limit;
+  const rows = rowResult.slice(0, limit);
+  if (reverseRows) rows.reverse();
+  const ranged = Boolean(fromId || toId);
+  const hasOlder = afterId ? true : (beforeId || !ranged) ? hasMore : false;
+  const hasNewer = afterId ? hasMore : (beforeId ? true : false);
   const ids = rows.map((m) => m.id);
   const [mentions, reactions, reads] = await Promise.all([
     ids.length ? q(db.supabase.from('message_mentions').select('message_id, user_id').in('message_id', ids)) : [],
@@ -813,7 +839,9 @@ app.get('/api/chats/:id/messages', wrap(async (req) => {
       reactions: reactions.filter((x) => x.message_id === m.id).map((x) => ({ user_id: x.user_id, emoji: x.emoji })),
       read_by: reads.filter((x) => x.message_id === m.id).map((x) => x.user_id),
     })),
-    has_more: hasMore,
+    has_older: hasOlder,
+    has_newer: hasNewer,
+    has_more: afterId ? hasNewer : hasOlder,
   };
 }));
 
