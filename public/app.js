@@ -1060,16 +1060,24 @@ function chatConversation() {
 const CHAT_SIDEBAR_LIMIT = 50;
 function chatSidebar() {
   const q = (UI.chatSearch || '').toLowerCase();
+  const recentByUser = new Map();
+  CHATS.forEach((c) => {
+    if (c.is_group || !c.other) return;
+    const at = c.last_message?.created_at || 0;
+    recentByUser.set(c.other.id, Math.max(recentByUser.get(c.other.id) || 0, at));
+  });
   const people = S.users.filter((u) => u.active && u.id !== ME.id)
     .filter((u) => !q || (u.name + ' ' + u.email).toLowerCase().includes(q))
-    .sort((a, b) => a.name.localeCompare(b.name))
+    .sort((a, b) => (recentByUser.get(b.id) || 0) - (recentByUser.get(a.id) || 0) || a.name.localeCompare(b.name))
     .slice(0, CHAT_SIDEBAR_LIMIT);
-  const groups = CHATS.filter((c) => c.is_group && (!q || String(c.name || '').toLowerCase().includes(q))).slice(0, CHAT_SIDEBAR_LIMIT);
+  const groups = CHATS.filter((c) => c.is_group && (!q || String(c.name || '').toLowerCase().includes(q)))
+    .sort((a, b) => (b.last_message?.created_at || 0) - (a.last_message?.created_at || 0))
+    .slice(0, CHAT_SIDEBAR_LIMIT);
   const userRow = (u) => `<button class="chat-row" data-act="chat-direct" data-user="${u.id}">${av(u.name, 34, u.avatar_url)}<div class="cm"><b>${esc(u.name)}</b><span>${esc(u.email)}</span></div></button>`;
   return `<div class="chat-side">
     <input id="chat-search" class="inp" placeholder="Search groups, name or email..." value="${esc(UI.chatSearch || '')}" autocomplete="off">
     ${groups.length ? `<div class="kl" style="margin:4px 2px">Groups</div><div class="chat-list">${groups.map(chatRow).join('')}</div>` : ''}
-    <div class="kl" style="margin:4px 2px">${q ? 'Matching users' : 'Users A–Z'}</div>
+    <div class="kl" style="margin:4px 2px">${q ? 'Matching users' : 'Recent & users'}</div>
     <div class="chat-list">${people.map(userRow).join('') || empty('No users found.')}</div>
   </div>`;
 }
