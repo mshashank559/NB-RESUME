@@ -1018,6 +1018,17 @@ function updateMentionDrop() {
   el.innerHTML = list.map((u) => `<button type="button" data-act="mention-pick" data-name="${esc(u.name)}">${esc(u.name)} · ${esc(u.email)}</button>`).join('');
   if (!drop) compose.appendChild(el);
 }
+function chatMessagesHtml() {
+  return CHAT_MSGS.map(chatMsgHtml).join('') || empty('No messages yet. Say hello!');
+}
+function renderChatMessages() {
+  const box = document.getElementById('chat-msgs');
+  if (!box) return;
+  const scrollTop = box.scrollTop;
+  const atBottom = box.scrollHeight - scrollTop - box.clientHeight < 80;
+  box.innerHTML = chatMessagesHtml();
+  box.scrollTop = atBottom ? box.scrollHeight : scrollTop;
+}
 function chatConversation() {
   const c = CHATS.find((x) => x.id === ACTIVE_CHAT);
   if (!c) return `<div class="chat-main">${empty('Select a chat, or search a name/email on the left to start one.')}</div>`;
@@ -1034,7 +1045,7 @@ function chatConversation() {
     : `<div class="chat-compose"><span class="muted">You do not have permission to send messages in this group.</span></div>`;
   return `<div class="chat-main">
     <div class="chat-head">${head}</div>
-    <div class="chat-msgs" id="chat-msgs">${CHAT_MSGS.map(chatMsgHtml).join('') || empty('No messages yet. Say hello!')}</div>
+    <div class="chat-msgs" id="chat-msgs">${chatMessagesHtml()}</div>
     <div class="typing-indicator" id="typing-indicator">${typingIndicatorHtml()}</div>
     ${compose}
   </div>`;
@@ -1080,7 +1091,7 @@ async function loadChats() {
 }
 async function openChat(id) {
   stopTyping(); clearTypingUsers();
-  ACTIVE_CHAT = id; UI.chatDraft = ''; UI.mentionTerm = ''; CHAT_MSGS = [];
+  ACTIVE_CHAT = id; UI.chatDraft = ''; UI.mentionTerm = ''; CHAT_MSGS = []; msgReloadSig = null;
   if (location.hash.replace(/^#\/?/, '') !== 'chats') location.hash = '#/chats'; else render();
   try {
     const [data] = await Promise.all([
@@ -1094,15 +1105,19 @@ async function openChat(id) {
     render();
   } catch (e) { toast(e.message, true); }
 }
-let msgReloadTimer = null;
+let msgReloadTimer = null, msgReloadSig = null;
 function reloadActiveMessages() {
-  if (!ACTIVE_CHAT || !location.hash.includes('chats')) return;
+  const chatId = ACTIVE_CHAT;
+  if (!chatId || !location.hash.includes('chats')) return;
   clearTimeout(msgReloadTimer);
   msgReloadTimer = setTimeout(async () => {
     try {
-      const d = await api(`/api/chats/${ACTIVE_CHAT}/messages`);
-      CHAT_MSGS = d.messages;
-      render();
+      const d = await api(`/api/chats/${chatId}/messages`);
+      if (ACTIVE_CHAT !== chatId || !location.hash.includes('chats')) return;
+      const sig = JSON.stringify(d.messages);
+      const changed = sig !== msgReloadSig;
+      msgReloadSig = sig; CHAT_MSGS = d.messages;
+      if (changed) renderChatMessages();
     } catch {}
   }, 300);
 }
@@ -1250,7 +1265,8 @@ const ACTIONS = {
         UI.chatDraft = ''; UI.mentionTerm = '';
         if (input) input.value = '';
         if (result.message && !CHAT_MSGS.some((m) => m.id === result.message.id)) CHAT_MSGS.push(result.message);
-        render();
+        updateMentionDrop();
+        renderChatMessages();
       }
       loadChats().catch(() => {});
       reloadActiveMessages();
