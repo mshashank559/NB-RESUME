@@ -700,6 +700,19 @@ async function requireChatMember(u, chatId) {
   return { chat, members };
 }
 const chatPerson = (x) => (x ? { id: x.id, name: x.name, email: x.email, avatar_url: x.avatar_url || null } : null);
+let chatLastMessagesRpcMissing = false;
+async function chatLastMessages(ids) {
+  if (!chatLastMessagesRpcMissing) {
+    try {
+      return (await q(db.supabase.rpc('get_chat_last_messages', { chat_ids: ids }))) || [];
+    } catch (error) {
+      // The SQL helper is optional during a rolling deployment.
+      chatLastMessagesRpcMissing = true;
+      console.warn('Chat last-message RPC unavailable; using fallback:', error.message);
+    }
+  }
+  return q(db.supabase.from('messages').select('id, chat_id, sender_id, body, created_at').in('chat_id', ids).order('id', { ascending: false }).limit(500));
+}
 
 app.get('/api/chats', wrap(async (req) => {
   const u = req.user;
@@ -709,7 +722,7 @@ app.get('/api/chats', wrap(async (req) => {
   const [chatRows, memberRows, msgRows, notifRows, dir] = await Promise.all([
     q(db.supabase.from('chats').select('*').in('id', ids)),
     q(db.supabase.from('chat_members').select('chat_id, user_id, can_post').in('chat_id', ids)),
-    q(db.supabase.from('messages').select('id, chat_id, sender_id, body, created_at').in('chat_id', ids).order('id', { ascending: false }).limit(500)),
+    chatLastMessages(ids),
     q(db.supabase.from('notifications').select('chat_id').eq('user_id', u.id).is('read_at', null)),
     directory(),
   ]);
@@ -775,10 +788,17 @@ app.post('/api/chats/group', wrap(async (req) => {
 app.get('/api/chats/:id/messages', wrap(async (req) => {
   const u = req.user;
   await requireChatMember(u, Number(req.params.id));
-  const [rows, dir] = await Promise.all([
-    q(db.supabase.from('messages').select('*').eq('chat_id', req.params.id).order('id').limit(500)),
-    directory(),
-  ]);
+  const afterId = Number(req.query.after_id || 0);
+  if (req.query.after_id && (!Number.isSafeInteger(afterId) || afterId <= 0)) fail(400, 'Invalid after_id.');
+  const requestedLimit = Number(req.query.limit || 500);
+  if (!Number.isSafeInteger(requestedLimit) || requestedLimit < 1) fail(400, 'Invalid limit.');
+  const limit = Math.min(requestedLimit, 500);
+  let messageQuery = db.supabase.from('messages').select('*').eq('chat_id', req.params.id);
+  if (afterId) messageQuery = messageQuery.gt('id', afterId).order('id').limit(limit + 1);
+  else messageQuery = messageQuery.order('id').limit(limit);
+  const [rowResult, dir] = await Promise.all([q(messageQuery), directory()]);
+  const hasMore = Boolean(afterId && rowResult.length > limit);
+  const rows = afterId ? rowResult.slice(0, limit) : rowResult;
   const ids = rows.map((m) => m.id);
   const [mentions, reactions, reads] = await Promise.all([
     ids.length ? q(db.supabase.from('message_mentions').select('message_id, user_id').in('message_id', ids)) : [],
@@ -793,6 +813,7 @@ app.get('/api/chats/:id/messages', wrap(async (req) => {
       reactions: reactions.filter((x) => x.message_id === m.id).map((x) => ({ user_id: x.user_id, emoji: x.emoji })),
       read_by: reads.filter((x) => x.message_id === m.id).map((x) => x.user_id),
     })),
+    has_more: hasMore,
   };
 }));
 

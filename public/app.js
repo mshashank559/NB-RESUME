@@ -1106,17 +1106,33 @@ async function openChat(id) {
   } catch (e) { toast(e.message, true); }
 }
 let msgReloadTimer = null, msgReloadSig = null;
-function reloadActiveMessages() {
+function reloadActiveMessages(full = false) {
   const chatId = ACTIVE_CHAT;
   if (!chatId || !location.hash.includes('chats')) return;
   clearTimeout(msgReloadTimer);
   msgReloadTimer = setTimeout(async () => {
     try {
-      const d = await api(`/api/chats/${chatId}/messages`);
+      const afterId = !full && CHAT_MSGS.length ? CHAT_MSGS[CHAT_MSGS.length - 1].id : null;
+      const query = afterId ? `?after_id=${encodeURIComponent(afterId)}&limit=100` : '';
+      const d = await api(`/api/chats/${chatId}/messages${query}`);
       if (ACTIVE_CHAT !== chatId || !location.hash.includes('chats')) return;
-      const sig = JSON.stringify(d.messages);
+      if (afterId) {
+        if (!d.messages.length) return;
+        const known = new Set(CHAT_MSGS.map((m) => m.id));
+        const incoming = d.messages.filter((m) => !known.has(m.id));
+        if (!incoming.length) { if (d.has_more) reloadActiveMessages(); return; }
+        CHAT_MSGS = [...CHAT_MSGS, ...incoming].sort((a, b) => a.id - b.id);
+        msgReloadSig = JSON.stringify(CHAT_MSGS);
+        renderChatMessages();
+        if (d.has_more) reloadActiveMessages();
+        return;
+      }
+      const merged = new Map(CHAT_MSGS.map((m) => [m.id, m]));
+      d.messages.forEach((m) => merged.set(m.id, m));
+      const next = [...merged.values()].sort((a, b) => a.id - b.id);
+      const sig = JSON.stringify(next);
       const changed = sig !== msgReloadSig;
-      msgReloadSig = sig; CHAT_MSGS = d.messages;
+      msgReloadSig = sig; CHAT_MSGS = next;
       if (changed) renderChatMessages();
     } catch {}
   }, 300);
@@ -1145,8 +1161,8 @@ function connectRealtime() {
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'chats' }, () => loadChats().catch(() => {}))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'chat_members' }, () => loadChats().catch(() => {}))
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'message_reactions' }, () => reloadActiveMessages())
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'message_reads' }, () => reloadActiveMessages())
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'message_reactions' }, () => reloadActiveMessages(true))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'message_reads' }, () => reloadActiveMessages(true))
       .subscribe();
   } catch (e) { console.warn('Realtime unavailable', e); }
 }
