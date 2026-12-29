@@ -4,17 +4,15 @@ A web app for the resume desk. It tracks each candidate from the moment Sales cl
 
 * Sales adds a candidate with the Candidate Resume Alteration Template and five document slots. The Resume Checklist, US ID Proof, Indian ID Proof and EAD Proof are required; Other Document is optional.
 * The Manager assigns it to a specific person in the Internal or External resume team (for example "Internal · Ankita" or "External · Pratik"). A fixed 48-hour deadline starts immediately at assignment for both teams; no separate acceptance step is needed. An open request can be reassigned to another person in the same or the other team before it is Done.
-* When the resume is done, the Manager selects the Marketing Manager. If that Manager has exactly one active TL, the profile is automatically assigned to that TL. The Marketing Manager can assign an SR from the profile's **View** screen; if no unique active TL is configured, the profile stays with the Manager for SR assignment. The SR-assignment timer starts at that handoff.
-* A resume that misses its deadline shows as **Escalated**. If it is still open a set number of hours later (24 by default), Admin sees it too.
+* When the resume is done, the Manager selects the Marketing Manager. If that Manager has exactly one active TL, the profile is automatically assigned to that TL. The Marketing Manager can assign an SR from the profile's **View** screen; if no unique active TL is configured, the profile stays with the Manager for SR assignment.
 * The Marketing Manager gives the profile to a TL or straight to an SR. The TL gives it to an SR.
 * Candidate lists across roles can be filtered by month and an inclusive date range; when both are selected, both filters apply. Admin, Marketing Managers and Marketing TLs can export the currently filtered candidates as XLSX or PDF.
 * SRs (and their TL or manager) raise change requests with the Candidate Resume Alteration Template: candidate name, contact number, technology, technology-change choice, special requirements and the latest resume attachment. These go back to the Manager and follow the same steps.
 * The External team has no login. Create a role with the **External resume team** access (for example "External Resume Team") and add External members to it; users whose only access is External resume team cannot sign in. The Manager assigns requests to them by name and records their steps on the **External timeline** tab.
 * Every screen refreshes after a successful write through the existing Supabase Realtime `nb-chats` channel. Each client fetches only its own authorized state; polling remains a fallback if Realtime is unavailable. Half-filled forms are preserved during refreshes.
-* Every candidate has a **Resume history**: every version (v1, v2, ...) with the date, request type, team, who wrote it, who raised the request, deadline and on-time status, notes, and a link to open that version's file, plus the full event timeline. The Assign dialog for a change request shows this history and pre-selects the person who wrote the latest version.
+* Every candidate has a **Resume history**: every version (v1, v2, ...) with the date, request type, team, who wrote it, who raised the request, 48-hour target status, notes, and a link to open that version's file, plus the full event timeline. The Assign dialog for a change request shows this history and pre-selects the person who wrote the latest version.
 * Sales dashboards show a live feed of activity on their own and their direct reports' candidates, including change requests and new resume versions.
-* Escalations are calculated whenever state refreshes. A deadline that passes without another write is picked up by the regular refresh/poll; no separate scheduler is required.
-* Escalations tabs: Manager, Admin, Marketing Manager, Marketing TL and SR each have one, showing open and resolved escalations for what they can see. Sales sees escalations of its own candidates on its dashboard.
+* Time tracking: each assigned request has a fixed 48-hour target from assignment. Active requests show elapsed time (`20 h of 48 h`, or `72 h (24 h over 48 h)` in neutral text if past 48 h), and completed requests show `Done in X h` (plus `(over 48 h)` if longer). There are no deadline alerts or automatic status changes.
 
 ## Run it on Windows
 
@@ -97,14 +95,14 @@ Roles are not fixed. Admin can add, rename or remove roles on **Users & roles** 
 
 | Access | What it unlocks |
 | --- | --- |
-| Admin | Dashboard, all profiles and timelines, add candidates, full resume desk actions, all escalations, users & roles, login activity and settings. Admin can assign requests and profiles, upload completed resumes, send completed candidates to Marketing, raise changes and manage Marketing assignments. |
-| Resume desk | Assign requests to a person (Internal or External), reassign open requests, update the External timeline, extend a deadline once, send completed candidates to a Marketing Manager, see escalations and the workload-by-person card |
+| Admin | Dashboard, all profiles and timelines, add candidates, full resume desk actions, users & roles, login activity and settings. Admin can assign requests and profiles, upload completed resumes, send completed candidates to Marketing, raise changes and manage Marketing assignments. |
+| Resume desk | Assign requests to a person (Internal or External), reassign open requests, update the External timeline, send completed candidates to a Marketing Manager, and see the workload-by-person card |
 | Sales | Add candidates, see your own and your direct reports' candidates |
 | Internal resume team | Work on requests assigned to you (My queue) and upload final resumes; Manager/Admin can use the Mine / Whole team filter |
 | External resume team (`resume.external`) | No login. The Manager assigns requests to this person by name and records the work |
-| Marketing manager | Receive profiles, assign or reassign a TL/SR from **Profiles** or **View**, see escalations for their team (including late resumes headed to them) |
-| Marketing team lead | Receive automatically assigned profiles and give them to SRs, see escalations for their team |
-| SR | Own profiles, raise change requests, see escalations on their change requests |
+| Marketing manager | Receive profiles, assign or reassign a TL/SR from **Profiles** or **View** |
+| Marketing team lead | Receive automatically assigned profiles and give them to SRs |
+| SR | Own profiles, raise change requests |
 
 A role can combine several of these. Each user sees the tabs for every access their role has.
 
@@ -136,9 +134,6 @@ The Resume Checklist and candidate notes are visible to everyone who can see tha
 
 ## Settings (Admin → Settings)
 
-* Deadline options (hours)
-* Hours after the deadline before Admin also sees the escalation
-* Hours a profile can wait before it must reach an SR (the timer starts when the Manager sends the resume to a Marketing Manager)
 * Labels for the five fixed document slots in the Add candidate form
 
 ## Where data lives

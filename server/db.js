@@ -18,7 +18,7 @@ const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SEC
 
 const PERMS = {
   'admin.all': 'Admin: see everything, manage users, roles, settings and login activity',
-  'desk.manage': 'Resume desk: assign to resume teams, update the External timeline, extend deadlines',
+  'desk.manage': 'Resume desk: assign to resume teams, update the External timeline',
   'candidate.create': 'Sales: add candidates and follow their own team\'s candidates',
   'resume.work': 'Internal resume team: work on assigned requests and upload finished resumes',
   'resume.external': 'External resume team member: assigned by the Manager; cannot sign in',
@@ -28,8 +28,6 @@ const PERMS = {
 };
 
 const DEFAULT_SETTINGS = {
-  admin_after_h: 24,
-  sr_assign_h: 24,
   documents: [
     { key: 'resume_checklist', label: 'Resume Checklist', required: true, restricted: false },
     { key: 'us_id', label: 'US ID Proof', required: true, restricted: true },

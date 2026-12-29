@@ -110,12 +110,12 @@ tr.click{cursor:pointer}tr.click:hover td{background:#fafbff}
 .nm{display:flex;gap:10px;align-items:center}.nm b{display:block}.nm small{color:var(--muted);font-size:12px}
 .acts{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 
-/* escalation rows */
-.esc{display:flex;gap:12px;align-items:center;padding:14px;border-radius:16px;flex-wrap:wrap}
-.esc.r{background:#fff1f1}.esc.a{background:#fffaeb}
-.esc .ei{width:36px;height:36px;border-radius:12px;color:#fff;display:flex;align-items:center;justify-content:center;flex:none}
-.esc.r .ei{background:var(--red)}.esc.a .ei{background:var(--amber)}
-.esc .et{flex:1;min-width:180px}.esc .et b{font-size:14px}.esc .et div{font-size:12px;color:#5b6480;margin-top:2px}
+/* notice rows */
+.notice-row{display:flex;gap:12px;align-items:center;padding:14px;border-radius:16px;flex-wrap:wrap}
+.notice-row.r{background:#fff1f1}.notice-row.a{background:#fffaeb}
+.notice-row .ei{width:36px;height:36px;border-radius:12px;color:#fff;display:flex;align-items:center;justify-content:center;flex:none}
+.notice-row.r .ei{background:var(--red)}.notice-row.a .ei{background:var(--amber)}
+.notice-row .et{flex:1;min-width:180px}.notice-row .et b{font-size:14px}.notice-row .et div{font-size:12px;color:#5b6480;margin-top:2px}
 
 /* steps & timeline */
 .step{display:flex;gap:16px;align-items:flex-start;padding:18px;border-radius:18px;border:1px solid var(--line);background:#fff;flex-wrap:wrap}

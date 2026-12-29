@@ -109,7 +109,6 @@ async function saveFile(f, candId, reqId, kind, label, version, by, docKey = nul
 const pick = (files, name) => (files || []).find((f) => f.fieldname === name);
 
 // ---------- derived state ----------
-function reqState(r, now) { return r.status === 'accepted' && r.due_at && now > r.due_at ? 'escalated' : r.status; }
 // One bulk decision for every restricted-document check in /api/state.
 // Single-file downloads use canSeeRestricted() below.
 async function restrictedCandidateIds(u, candidates) {
@@ -144,24 +143,25 @@ async function buildCandidate(c, S, now, names, roles, u, data, restrictedOk) {
     q(db.supabase.from('files').select('id, request_id, kind, label, name, size, version, at, doc_key').eq('candidate_id', c.id).order('id')),
     q(db.supabase.from('events').select('id, action, detail, at, actor_id').eq('candidate_id', c.id).order('at').order('id')),
   ]);
-  const reqs = reqRows.map((r) => {
-    const state = reqState(r, now);
-    return { ...r, state, raised_by_name: hideSalesName ? 'Hidden' : displayName(r.raised_by), mm_name: displayName(r.mm_id), assignee_name: displayName(r.assignee_id),
-      esc_level: state === 'escalated' ? (now > r.due_at + S.admin_after_h * H ? 'admin' : 'manager') : null };
-  });
+  const reqs = reqRows.map((r) => ({
+    ...r,
+    state: r.status,
+    raised_by_name: hideSalesName ? 'Hidden' : displayName(r.raised_by),
+    mm_name: displayName(r.mm_id),
+    assignee_name: displayName(r.assignee_id),
+  }));
   const cur = reqs[reqs.length - 1] || null;
   const open = cur && cur.status !== 'done' ? cur : null;
   const waiting_marketing = !c.mm_id && !!cur && cur.status === 'done';
   let profile_status = null;
   if (c.mm_id) profile_status = open && open.type === 'change' ? 'change' : !c.sr_id ? 'needs_sr' : 'with_sr';
-  const mkt_escalated = !!(c.profile_at && !c.sr_id && now - c.profile_at > S.sr_assign_h * H);
   const restrictedOkNow = restrictedOk !== undefined ? restrictedOk : await canSeeRestricted(u, c);
   return {
     ...candidate, waiting_marketing, marketing_wait_ms: waiting_marketing ? now - cur.done_at : null,
     created_by_name: hideSalesName ? 'Hidden' : displayName(c.created_by), mm_name: displayName(c.mm_id), tl_name: displayName(c.tl_id), sr_name: displayName(c.sr_id),
     requests: reqs, current: cur, open_request: open,
-    status: !cur ? 'unassigned' : cur.state,
-    profile_status, mkt_escalated,
+    status: !cur ? 'unassigned' : cur.status,
+    profile_status,
     files: fileRows.filter((f) => !isRestrictedDocument(f, S) || restrictedOkNow),
     events: eventRows.map((e) => ({
       ...e,
@@ -408,7 +408,7 @@ function candidatesXlsx(rows) {
   });
 }
 function candidateExportRows(candidates) {
-  const statusLabels = { unassigned: 'Unassigned', sent: 'Sent', accepted: 'Accepted', done: 'Done', escalated: 'Escalated' };
+  const statusLabels = { unassigned: 'Unassigned', sent: 'Sent', accepted: 'Accepted', done: 'Done' };
   const asDate = (value) => value ? new Date(value) : null;
   return candidates.map((c) => ({
     Candidate: c.name,
@@ -583,21 +583,6 @@ app.post('/api/requests/:id/done', upload.single('resume'), wrap(async (req) => 
   await log(cand.id, r.id, u.id, 'Done', `Resume v${version} uploaded${cand.mm_id ? ` · sent back to ${await nameOf(cand.mm_id)}` : ''}`);
   return { ok: true };
 }));
-app.post('/api/requests/:id/extend', wrap(async (req) => {
-  const u = req.user; need(u, 'desk.manage');
-  const r = await loadReq(req.params.id);
-  if (r.status !== 'accepted') fail(400, 'Only a running deadline can be extended.');
-  if (r.extended_h) fail(400, 'This deadline has already been extended once.');
-  const hours = Number(req.body.hours); const reason = String(req.body.reason || '').trim();
-  if (!(hours > 0 && hours <= 168)) fail(400, 'Enter how many hours to add.');
-  if (!reason) fail(400, 'Please give a reason.');
-  await q(db.supabase.from('requests').update({
-    extended_h: hours, extend_reason: reason, due_at: r.due_at + hours * H,
-  }).eq('id', r.id));
-  await log(r.candidate_id, r.id, u.id, 'Extended', `+${hours} h · ${reason}`);
-  return { ok: true };
-}));
-
 app.post('/api/candidates/:id/marketing', wrap(async (req) => {
   const u = req.user; need(u, 'desk.manage');
   const c = await q(db.supabase.from('candidates').select('*').eq('id', req.params.id).maybeSingle());
@@ -1082,8 +1067,6 @@ app.delete('/api/users/:id', wrap(async (req) => {
 app.put('/api/settings', wrap(async (req) => {
   need(req.user, 'admin.all');
   const b = req.body;
-  if (b.admin_after_h !== undefined) await db.setSetting('admin_after_h', Math.max(1, Number(b.admin_after_h) || 24));
-  if (b.sr_assign_h !== undefined) await db.setSetting('sr_assign_h', Math.max(1, Number(b.sr_assign_h) || 24));
   if (b.documents !== undefined) {
     if (!Array.isArray(b.documents) || b.documents.length !== db.settings().documents.length) fail(400, 'Update the labels for all five documents.');
     const labelsByKey = new Map(b.documents.map((doc) => [doc && doc.key, String(doc && doc.label || '').trim()]));

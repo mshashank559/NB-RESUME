@@ -113,7 +113,7 @@ async function loadNotifications() {
 const C = {
   unassigned: ['#eef1f7', '#3b4566', '#94a3b8', 'Unassigned'], sent: ['#e0f2fe', '#075985', '#0ea5e9', 'Sent'],
   accepted: ['#ede9fe', '#5b21b6', '#7c3aed', 'Deadline running'], done: ['#dcfce7', '#166534', '#16a34a', 'Done'],
-  escalated: ['#fee2e2', '#991b1b', '#dc2626', 'Escalated'], needs_sr: ['#e0e7ff', '#1e2a9b', '#4f46e5', 'Needs SR'],
+  needs_sr: ['#e0e7ff', '#1e2a9b', '#4f46e5', 'Needs SR'],
   with_sr: ['#dcfce7', '#166534', '#16a34a', 'With SR'], change: ['#fef3c7', '#92400e', '#f59e0b', 'Change requested'],
   active: ['#dcfce7', '#166534', '#16a34a', 'Active'], inactive: ['#eef1f7', '#3b4566', '#94a3b8', 'Inactive'],
   ok: ['#dcfce7', '#166534', '#16a34a', 'Success'], failed: ['#fee2e2', '#991b1b', '#dc2626', 'Failed'], online: ['#dcfce7', '#166534', '#16a34a', 'Online'],
@@ -151,7 +151,7 @@ const sel = (key, label, opts) => { const cur = F[key] ?? opts[0][0]; return `<l
 const fseg = (label, key, opts, labels) => `<div class="fl"><span class="kl">${label}</span>${seg(key, opts, labels)}</div>`;
 const filters = (...items) => `<div class="card filters">${items.join('')}</div>`;
 const WARN = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M12 8v5M12 17h.01"/><path d="M10.3 3.9 2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>';
-const escRow = (title, detail, level, action = '', tone = 'r') => `<div class="esc ${tone}"><div class="ei">${WARN}</div><div class="et"><b>${title}</b><div>${detail}</div></div>${level ? tag(level, '#fff', tone === 'r' ? '#dc2626' : '#d97706') : ''}${action}</div>`;
+const actionRow = (title, detail, level, action = '', tone = 'a') => `<div class="notice-row ${tone}"><div class="ei">${WARN}</div><div class="et"><b>${title}</b><div>${detail}</div></div>${level ? tag(level, '#fff', tone === 'r' ? '#dc2626' : '#d97706') : ''}${action}</div>`;
 
 function ring(pct, color) {
   pct = Math.max(0, Math.min(100, Math.round(pct || 0))); const c = 138.2;
@@ -195,10 +195,25 @@ const matchQ = (c) => !Q || [c.name, c.technology, c.phone].some((v) => String(v
 function dueTag(r) {
   if (!r) return '<span class="muted">-</span>';
   const t = now();
-  if (r.state === 'escalated') return toneTag(dur(t - r.due_at) + ' late', 'r');
-  if (r.state === 'accepted') { const left = r.due_at - t; const frac = left / (r.deadline_h * H); return toneTag(dur(left) + ' left', frac < 0.25 ? 'a' : 'g'); }
-  if (r.state === 'sent') return toneTag('Not set', 'n');
-  if (r.state === 'done' && r.accepted_at) return toneTag('Done in ' + dur(r.done_at - r.accepted_at), r.due_at && r.done_at > r.due_at ? 'a' : 'g');
+  if (r.status === 'sent') return toneTag('Not started', 'n');
+  if (r.status === 'accepted') {
+    const start = r.accepted_at || r.assigned_at || r.created_at;
+    if (!start) return toneTag('Not started', 'n');
+    const elapsed = Math.max(0, t - start);
+    const limit = RESUME_DEADLINE_H * H;
+    const elapsedH = Math.floor(elapsed / H);
+    if (elapsed > limit) {
+      const overH = Math.floor((elapsed - limit) / H);
+      return `<span class="muted">${elapsedH} h (${overH > 0 ? overH + ' h ' : ''}over ${RESUME_DEADLINE_H} h)</span>`;
+    }
+    return toneTag(`${elapsedH} h of ${RESUME_DEADLINE_H} h`, elapsed >= (RESUME_DEADLINE_H - 12) * H ? 'a' : 'g');
+  }
+  if (r.status === 'done' && r.accepted_at) {
+    const taken = Math.max(0, r.done_at - r.accepted_at);
+    const takenH = Math.floor(taken / H);
+    const over = taken > RESUME_DEADLINE_H * H;
+    return toneTag(`Done in ${takenH} h${over ? ` (over ${RESUME_DEADLINE_H} h)` : ''}`, over ? 'n' : 'g');
+  }
   return '<span class="muted">-</span>';
 }
 const lastNDays = (n) => { const out = []; const d = new Date(now()); d.setHours(0, 0, 0, 0); for (let i = n - 1; i >= 0; i--) out.push(d.getTime() - i * DAY); return out; };
@@ -206,22 +221,22 @@ const perDay = (times, days) => days.map((d) => times.filter((t) => t >= d && t 
 const lastNWeeks = (n) => { const out = []; const d = new Date(now()); d.setHours(0, 0, 0, 0); const start = d.getTime() - ((d.getDay() + 6) % 7) * DAY; for (let i = n - 1; i >= 0; i--) out.push(start - i * 7 * DAY); return out; };
 const perWeek = (times, weeks) => weeks.map((w) => times.filter((t) => t >= w && t < w + 7 * DAY).length);
 const weekLabel = (w) => new Date(w).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
-const onTime = (list) => { const d = list.filter((r) => r.status === 'done' && r.due_at); return d.length ? Math.round(pct(d.filter((r) => r.done_at <= r.due_at).length, d.length)) : null; };
+const onTime = (list) => { const d = list.filter((r) => r.status === 'done' && r.accepted_at); return d.length ? Math.round(pct(d.filter((r) => r.done_at - r.accepted_at <= RESUME_DEADLINE_H * H).length, d.length)) : null; };
 const fileLink = (f) => `<a href="/api/files/${f.id}" target="_blank" rel="noopener" style="font-weight:600">${esc(f.kind === 'input' ? (f.version ? 'Resume sent for change' : 'Resume from sales') : f.label)}${f.kind === 'input' ? ' · ' + new Date(f.at).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' }) : ''}</a>`;
 const latestFinal = (c) => [...c.files].reverse().find((f) => f.kind === 'final');
 // Change 4: every resume version of a candidate, newest request first
 function resumeHistory(c) {
   const rows = [...c.requests].sort((a, b) => b.id - a.id).map((r) => {
     const f = c.files.find((x) => x.request_id === r.id && x.kind === 'final') || c.files.find((x) => x.request_id === r.id);
-    const timing = r.status === 'done' && r.due_at
-      ? (r.done_at <= r.due_at ? toneTag('On time', 'g') : toneTag('Late', 'a'))
+    const timing = r.status === 'done' && r.accepted_at
+      ? (r.done_at - r.accepted_at <= RESUME_DEADLINE_H * H ? toneTag('Within 48 h', 'g') : toneTag('Over 48 h', 'n'))
       : '<span class="muted">-</span>';
     return [f && f.version ? tag('v' + f.version) : '<span class="muted">-</span>', r.done_at ? when(r.done_at) : '<span class="muted">Not done</span>',
       r.type === 'change' ? 'Change' : 'New lead',
       esc((r.team === 'external' ? 'External' : 'Internal') + (r.assignee_name ? ' · ' + r.assignee_name : r.team ? ' · Not recorded' : '')),
-      esc(r.raised_by_name || '-'), r.deadline_h ? r.deadline_h + ' h' : '-', timing, esc(r.special || '-'), f ? fileLink(f) : '-'];
+      esc(r.raised_by_name || '-'), r.accepted_at ? '48 h' : '-', timing, esc(r.special || '-'), f ? fileLink(f) : '-'];
   });
-  return `<div class="kl" style="margin:14px 0 6px">Resume history</div>` + table(['Version', 'Done', 'Request', 'Team / writer', 'Raised by', 'Deadline', 'Timing', 'Notes', 'File'], rows, 1100);
+  return `<div class="kl" style="margin:14px 0 6px">Resume history</div>` + table(['Version', 'Done', 'Request', 'Team / writer', 'Raised by', 'Target', 'Timing', 'Notes', 'File'], rows, 1100);
 }
 // Change 3.7: per-person workload for Manager and Admin dashboards
 function workloadCard() {
@@ -232,11 +247,11 @@ function workloadCard() {
     if (!people.has(r.assignee_id)) people.set(r.assignee_id, { name: r.assignee_name || 'Not recorded', open: 0, done: 0, ontime: 0 });
     const p = people.get(r.assignee_id);
     if (r.status === 'accepted') p.open++;
-    if (r.status === 'done' && r.done_at >= m.getTime()) { p.done++; if (r.due_at && r.done_at <= r.due_at) p.ontime++; }
+    if (r.status === 'done' && r.done_at >= m.getTime()) { p.done++; if (r.accepted_at && r.done_at - r.accepted_at <= RESUME_DEADLINE_H * H) p.ontime++; }
   }
   const rows = [...people.values()].sort((a, b) => b.open - a.open || b.done - a.done).map((p) =>
     [esc(p.name), p.open, p.done, p.done ? toneTag(Math.round((p.ontime / p.done) * 100) + '%', p.ontime / p.done >= 0.8 ? 'g' : 'a') : '<span class="muted">-</span>']);
-  return card('Workload by person', 'Open requests and resumes done this month', rows.length ? table(['Person', 'Open', 'Done this month', 'On time'], rows, 520) : empty('No one has been assigned yet.'));
+  return card('Workload by person', 'Open requests and resumes done this month', rows.length ? table(['Person', 'Open', 'Done this month', 'Done within 48 h'], rows, 520) : empty('No one has been assigned yet.'));
 }
 function inPeriod(key, timestamp) {
   const month = F[`${key}_month`] || '';
@@ -272,33 +287,27 @@ const isSR = (u) => u.perms.includes('profile.own');
 // ============ views ============
 const VIEWS = {};
 const GROUPS = [
-  { perm: 'admin.all', label: 'Admin', tabs: [['admin', 'Dashboard'], ['admin-profiles', 'All profiles'], ['sales-add', 'Add candidate'], ['admin-desk', 'Resume desk'], ['admin-escalations', 'Escalations'], ['admin-users', 'Users &amp; roles'], ['admin-logins', 'Login activity'], ['admin-settings', 'Settings']] },
-  { perm: 'desk.manage', label: 'Resume desk', tabs: [['desk', 'Dashboard'], ['desk-candidates', 'Candidates'], ['desk-external', 'External timeline'], ['desk-escalations', 'Escalations']] },
+  { perm: 'admin.all', label: 'Admin', tabs: [['admin', 'Dashboard'], ['admin-profiles', 'All profiles'], ['sales-add', 'Add candidate'], ['admin-desk', 'Resume desk'], ['admin-users', 'Users &amp; roles'], ['admin-logins', 'Login activity'], ['admin-settings', 'Settings']] },
+  { perm: 'desk.manage', label: 'Resume desk', tabs: [['desk', 'Dashboard'], ['desk-candidates', 'Candidates'], ['desk-external', 'External timeline']] },
   { perm: 'candidate.create', label: 'Sales', tabs: [['sales', 'Dashboard'], ['sales-add', 'Add candidate'], ['sales-list', 'My candidates']] },
   { perm: 'resume.work', label: 'Resume team', tabs: [['rt', 'Dashboard'], ['rt-queue', 'My queue']] },
-  { perm: 'profile.assign', label: 'Marketing', tabs: [['mm', 'Dashboard'], ['mm-profiles', 'Profiles'], ['mm-escalations', 'Escalations']] },
-  { perm: 'profile.assign_sr', label: 'Team lead', tabs: [['tl', 'Dashboard'], ['tl-profiles', 'Profiles'], ['tl-escalations', 'Escalations']] },
-  { perm: 'profile.own', label: 'My work', tabs: [['sr', 'My profiles'], ['sr-change', 'Change requests'], ['sr-escalations', 'Escalations']] },
+  { perm: 'profile.assign', label: 'Marketing', tabs: [['mm', 'Dashboard'], ['mm-profiles', 'Profiles']] },
+  { perm: 'profile.assign_sr', label: 'Team lead', tabs: [['tl', 'Dashboard'], ['tl-profiles', 'Profiles']] },
+  { perm: 'profile.own', label: 'My work', tabs: [['sr', 'My profiles'], ['sr-change', 'Change requests']] },
   { label: '', tabs: [['chats', 'Chats']] },
 ];
 function myGroups() { return ME ? GROUPS.filter((g) => !g.perm || (ME.perms.includes('admin.all') ? g.perm === 'admin.all' : has(g.perm))) : []; }
 function badge(key) {
   const rs = reqs(); const c = cands();
   const n = {
-    'desk-escalations': rs.filter((r) => r.state === 'escalated').length,
     'desk-candidates': rs.filter((r) => r.status === 'unassigned').length,
     'desk-external': rs.filter((r) => r.team === 'external' && r.status === 'accepted').length,
     'rt-queue': rs.filter((r) => r.team === 'internal' && r.status === 'accepted' && r.assignee_id === ME.id).length,
     'chats': NOTIFS.length,
     'mm-profiles': c.filter((x) => x.mm_id === ME.id && !x.sr_id).length,
     'tl-profiles': c.filter((x) => x.tl_id === ME.id && !x.sr_id).length,
-    'admin-escalations': openEsc(c).length,
-    'mm-escalations': openEsc(mmList()).length,
-    'tl-escalations': openEsc(mine('tl_id')).length,
-    'sr-escalations': openEsc(mine('sr_id'), true).length,
   }[key];
-  const red = key.endsWith('escalations');
-  return n ? `<span class="badge" style="${red ? 'background:#dc2626' : ''}">${n}</span>` : '';
+  return n ? `<span class="badge">${n}</span>` : '';
 }
 
 const bellSvg = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>`;
@@ -354,33 +363,24 @@ function render() {
 function deskKpis() {
   const rs = reqs(); const wk = now() - 7 * DAY;
   const waiting = cands().filter((c) => c.waiting_marketing);
-  const n = (s) => rs.filter((r) => r.state === s).length;
+  const n = (s) => rs.filter((r) => r.status === s).length;
   const done = rs.filter((r) => r.status === 'done' && r.done_at > wk).length;
-  const running = n('accepted') + n('escalated');
-  return [kpi('Unassigned', n('unassigned'), 'Waiting for you'), kpi('Assigned this week', rs.filter((r) => r.assigned_at >= wk).length, '48-hour deadline starts on assignment'), kpi('Deadline running', n('accepted'), 'Within 48 hours', pct(n('accepted'), running), '#7c3aed'),
-    kpi('Done, waiting for marketing', waiting.length, 'Choose a Marketing Manager'), kpi('Done this week', done, 'Resume work complete', onTime(rs.filter((r) => r.done_at > wk)), '#16a34a'), kpi('Escalated', n('escalated'), 'Past deadline', pct(n('escalated'), running), '#dc2626', true)];
+  return [kpi('Unassigned', n('unassigned'), 'Waiting for you'), kpi('Assigned this week', rs.filter((r) => r.assigned_at >= wk).length, '48-hour target starts on assignment'), kpi('In progress', n('accepted'), 'Assigned to a resume team'),
+    kpi('Done, waiting for marketing', waiting.length, 'Choose a Marketing Manager'), kpi('Done this week', done, 'Done within 48 h', onTime(rs.filter((r) => r.done_at > wk)), '#16a34a')];
 }
 const candidateStatus = (c) => c.waiting_marketing ? toneTag('Done · choose marketing team', 'a') : st(c.status);
-function escAction(r) {
-  const parts = [];
-  if (!r.extended_h) parts.push(btn('Extend once', 'extend', { r: r.id }, 'bs'));
-  if (r.team === 'external') parts.push(`<a class="btn bs" href="#/desk-external" data-ext="${r.cand.id}">Update</a>`);
-  return `<div class="acts">${parts.join('')}</div>`;
-}
 VIEWS.desk = () => {
   const rs = reqs(); const days = lastNDays(7);
   const open = rs.filter((r) => r.status === 'accepted');
   const todo = rs.filter((r) => r.status === 'unassigned' && matchQ(r.cand));
   const waiting = cands().filter((c) => c.waiting_marketing && matchQ(c));
-  const escs = rs.filter((r) => r.state === 'escalated' && matchQ(r.cand));
   const ot = (t) => onTime(rs.filter((r) => r.team === t));
   return {
     title: `Hello, ${esc(ME.name.split(' ')[0])}`, sub: 'Every lead and change request passes through you. Here is where things stand.', kpis: deskKpis(),
     body: row(col(card('Resumes this week', 'Received vs done, last 7 days', area(perDay(rs.map((r) => r.created_at), days), perDay(rs.filter((r) => r.done_at).map((r) => r.done_at), days), days.map(day), 'Received', 'Done')), 'w2'),
       col(card('Internal vs External', 'Open resumes by team', donut([['Internal', open.filter((r) => r.team === 'internal').length, '#2342ff'], ['External', open.filter((r) => r.team === 'external').length, '#a78bfa']], open.length, 'open') +
-        `<div class="stat2"><div><div class="kl">Internal on time</div><div class="v">${ot('internal') ?? '-'}${ot('internal') !== null ? '%' : ''}</div></div><div style="background:#faf5ff"><div class="kl">External on time</div><div class="v">${ot('external') ?? '-'}${ot('external') !== null ? '%' : ''}</div></div></div>`), 'w1'))
-      + row(col(card('Needs your action', `${todo.length + waiting.length} items`, (todo.length || waiting.length) ? todo.map((r) => escRow(`${esc(r.cand.name)} · ${r.type === 'change' ? 'change request' : 'new lead'}`, `${esc(r.cand.technology)} · from ${esc(r.raised_by_name)} · ${ago(r.created_at)}`, r.type === 'change' ? 'Change' : 'New lead', btn('Assign', 'assign', { r: r.id }), 'a')).join('') + waiting.map((c) => escRow(`${esc(c.name)} · choose marketing team`, `${esc(c.technology)} · waiting ${dur(c.marketing_wait_ms)} since resume completed`, 'Done', btn('Send to marketing', 'send-marketing', { c: c.id }), 'a')).join('') : empty('All caught up. Nothing to assign.'), '<a class="btn bs" href="#/desk-candidates">View all</a>')),
-        col(card('Escalations', `${escs.length} open`, escs.length ? escs.map((r) => escRow(`${esc(r.cand.name)} · ${teamLabel(r)}`, `${r.deadline_h} h deadline passed ${dur(now() - r.due_at)} ago${r.esc_level === 'admin' ? ' · also with Admin' : ''}`, 'Escalated', escAction(r))).join('') : empty('No escalations. Everything is on time.'), '<a class="btn bs" href="#/desk-escalations">Open</a>'))) + workloadCard(),
+        `<div class="stat2"><div><div class="kl">Internal done within 48 h</div><div class="v">${ot('internal') ?? '-'}${ot('internal') !== null ? '%' : ''}</div></div><div style="background:#faf5ff"><div class="kl">External done within 48 h</div><div class="v">${ot('external') ?? '-'}${ot('external') !== null ? '%' : ''}</div></div></div>`), 'w1'))
+      + card('Needs your action', `${todo.length + waiting.length} items`, (todo.length || waiting.length) ? `<div class="list">${todo.map((r) => actionRow(`${esc(r.cand.name)} · ${r.type === 'change' ? 'change request' : 'new lead'}`, `${esc(r.cand.technology)} · from ${esc(r.raised_by_name)} · ${ago(r.created_at)}`, r.type === 'change' ? 'Change' : 'New lead', btn('Assign', 'assign', { r: r.id }), 'a')).join('') + waiting.map((c) => actionRow(`${esc(c.name)} · choose marketing team`, `${esc(c.technology)} · waiting ${dur(c.marketing_wait_ms)} since resume completed`, 'Done', btn('Send to marketing', 'send-marketing', { c: c.id }), 'a')).join('')}</div>` : empty('All caught up. Nothing to assign.'), '<a class="btn bs" href="#/desk-candidates">View all</a>') + workloadCard(),
   };
 };
 VIEWS['admin-desk'] = () => {
@@ -397,7 +397,6 @@ VIEWS['desk-candidates'] = () => {
   if (F.dc_type && F.dc_type !== 'all') list = list.filter((c) => c.current && c.current.type === F.dc_type);
   if (F.dc_by && F.dc_by !== 'all') list = list.filter((c) => c.current && String(c.current.raised_by) === F.dc_by);
   if (F.dc_mm && F.dc_mm !== 'all') list = list.filter((c) => String(c.mm_id || '') === F.dc_mm);
-  if (F.dc_dl && F.dc_dl !== 'all') list = list.filter((c) => c.current && String(c.current.deadline_h) === F.dc_dl);
   list = list.filter((c) => inPeriod('dc', c.current ? c.current.created_at : c.created_at));
   const raisers = [...new Map(reqs().map((r) => [r.raised_by, r.raised_by_name])).entries()];
   const mms = S.users.filter((u) => u.perms.includes('profile.assign'));
@@ -406,16 +405,15 @@ VIEWS['desk-candidates'] = () => {
     const externalAction = r && r.team === 'external' && r.status !== 'done'
       ? (has('admin.all') ? btn('Update External', 'external-update', { r: r.id }, 'bs') : `<a class="btn bs" href="#/desk-external" data-ext="${c.id}">Update</a>`)
       : '';
-    const act = `<div class="acts">${r && r.status === 'unassigned' ? btn('Assign', 'assign', { r: r.id }) : ''}${r && r.status === 'accepted' && has('desk.manage') ? btn('Reassign', 'assign', { r: r.id }, 'bs') : ''}${externalAction}${c.waiting_marketing ? btn('Send to marketing', 'send-marketing', { c: c.id }, 'bp') : ''}${has('desk.manage') && r && r.status === 'accepted' ? btn('Upload', 'done', { r: r.id }, 'bs') : ''}${r && r.status === 'accepted' && r.state === 'escalated' && !r.extended_h ? btn('Extend once', 'extend', { r: r.id }, 'bs') : ''}${btn('History', 'history', { c: c.id }, 'bs')}${btn('View', 'view', { c: c.id }, 'bs')}</div>`;
+    const act = `<div class="acts">${r && r.status === 'unassigned' ? btn('Assign', 'assign', { r: r.id }) : ''}${r && r.status === 'accepted' && has('desk.manage') ? btn('Reassign', 'assign', { r: r.id }, 'bs') : ''}${externalAction}${c.waiting_marketing ? btn('Send to marketing', 'send-marketing', { c: c.id }, 'bp') : ''}${has('desk.manage') && r && r.status === 'accepted' ? btn('Upload', 'done', { r: r.id }, 'bs') : ''}${btn('History', 'history', { c: c.id }, 'bs')}${btn('View', 'view', { c: c.id }, 'bs')}</div>`;
     return [nm(c.name, c.phone), esc(c.technology) + (r && r.tech_change ? ' ' + tag('Tech change', '#fff7ed', '#9a3412') : ''), typeTag(r), esc(r ? r.raised_by_name : c.created_by_name), teamLabel(r), candidateStatus(c), c.waiting_marketing ? toneTag('Waiting ' + dur(c.marketing_wait_ms), 'a') : dueTag(r), act];
   });
   return {
     title: 'All candidates', sub: 'One row per candidate, showing only its current status.', kpis: deskKpis(),
-    body: filters(fseg('Status', 'dc_st', ['All', 'Unassigned', 'accepted', 'Done', 'Escalated'], ['All', 'Unassigned', 'Deadline running', 'Done', 'Escalated']), fseg('Resume team', 'dc_team', ['All', 'Internal', 'External']),
+    body: filters(fseg('Status', 'dc_st', ['All', 'Unassigned', 'accepted', 'Done'], ['All', 'Unassigned', 'Deadline running', 'Done']), fseg('Resume team', 'dc_team', ['All', 'Internal', 'External']),
       sel('dc_type', 'Request', [['all', 'New lead + Change'], ['new', 'New lead'], ['change', 'Change']]), periodFilters('dc'),
-      sel('dc_by', 'Raised by', [['all', 'Everyone'], ...raisers.map(([id, n]) => [String(id), n])]), sel('dc_mm', 'Marketing', [['all', 'All teams'], ...mms.map((u) => [String(u.id), u.name])]),
-      sel('dc_dl', 'Deadline', [['all', 'Any'], ...[...new Set([...reqs().map((r) => r.deadline_h).filter(Boolean), RESUME_DEADLINE_H])].sort((a, b) => a - b).map((h) => [String(h), h + ' h'])]))
-      + card('Candidates', `Showing ${list.length} of ${cands().length}`, table(['Candidate', 'Technology', 'Request', 'Raised by', 'Team', 'Status', 'Deadline / waiting', ''], rows, 1250), exportButtons(list)),
+      sel('dc_by', 'Raised by', [['all', 'Everyone'], ...raisers.map(([id, n]) => [String(id), n])]), sel('dc_mm', 'Marketing', [['all', 'All teams'], ...mms.map((u) => [String(u.id), u.name])]))
+      + card('Candidates', `Showing ${list.length} of ${cands().length}`, table(['Candidate', 'Technology', 'Request', 'Raised by', 'Team', 'Status', 'Time', ''], rows, 1250), exportButtons(list)),
   };
 };
 VIEWS['desk-external'] = () => {
@@ -424,33 +422,17 @@ VIEWS['desk-external'] = () => {
   let panel = empty('No External resumes are open right now.');
   if (cur) {
     const c = cur.cand; const s = cur.status;
-    panel = `<div class="li" style="background:#f6f8fc;border:0">${nm(c.name, `${c.technology} · from ${cur.raised_by_name}`, true)}<span style="margin-left:auto" class="acts">${typeTag(cur)}${st(cur.state)}</span></div>
+    panel = `<div class="li" style="background:#f6f8fc;border:0">${nm(c.name, `${c.technology} · from ${cur.raised_by_name}`, true)}<span style="margin-left:auto" class="acts">${typeTag(cur)}${st(cur.status)}</span></div>
       <div class="step done"><div class="n">✓</div><div class="t"><b>Sent</b><div>Assigned to ${cur.assignee_name ? esc(cur.assignee_name) + ' (External)' : 'External'}${cur.assignee_name ? '' : ' · Not recorded'} on ${when(cur.assigned_at)}</div></div></div>
-      <div class="step done"><div class="n">✓</div><div class="t"><b>48-hour deadline started</b><div>Started on assignment · due ${when(cur.due_at)}</div></div>${dueTag(cur)}</div>
+      <div class="step done"><div class="n">✓</div><div class="t"><b>48-hour target started</b><div>Started on assignment · ${when(cur.accepted_at || cur.assigned_at)}</div></div>${dueTag(cur)}</div>
       <div class="step ${s === 'accepted' ? 'on' : ''}"><div class="n">3</div><div class="t"><b>Done</b><div>${cur.type === 'change' ? 'Upload the updated resume. It returns to the same marketing team.' : 'Upload the final resume. The Manager will choose a Marketing Manager next.'}</div></div>${s === 'accepted' ? btn('Upload resume', 'done', { r: cur.id }) : ''}</div>
-      ${cur.state === 'escalated' && !cur.extended_h ? `<div style="display:flex;justify-content:flex-end">${btn('Extend deadline once', 'extend', { r: cur.id }, 'bs')}</div>` : ''}
       <div class="kv"><div><span>Technology change</span><b>${cur.tech_change ? 'Yes' : 'No'}</b></div>${cur.special ? `<div style="display:block"><span>Special requirements</span><div style="margin-top:4px">${esc(cur.special)}</div></div>` : ''}<div><span>Files</span><span class="acts">${c.files.filter((f) => f.request_id === cur.id || f.kind === 'doc').map(fileLink).join(' · ') || '-'}</span></div></div>`;
   }
   return {
     title: 'External timeline', sub: 'The External team has no login. You record each step for them here.',
-    kpis: [kpi('External open', list.length, 'Across all stages'), kpi('Deadline running', list.filter((r) => r.state === 'accepted').length, '48 hours from assignment'), kpi('Escalated', list.filter((r) => r.state === 'escalated').length, 'Past deadline', null, '', true)],
-    body: filters(periodFilters('dx')) + row(col(card('External candidates', `${list.length} open`, list.length ? `<div class="list">${list.map((r) => `<div class="li click ${cur && r.id === cur.id ? 'on' : ''}" data-act="pick-ext" data-c="${r.cand.id}">${nm(r.cand.name, r.cand.technology)}<span style="margin-left:auto">${st(r.state)}</span></div>`).join('')}</div>` : empty('Nothing open.')), 'w1'),
-      col(card('Update timeline', cur ? 'Current status: ' + C[cur.state][3] : '', panel), 'w2')),
-  };
-};
-VIEWS['desk-escalations'] = () => {
-  const show = F.de_show || 'Open';
-  let list = reqs().filter((r) => matchQ(r.cand) && (show === 'Open' ? r.state === 'escalated' : show === 'Closed' ? r.status === 'done' && r.due_at && r.done_at > r.due_at : r.state === 'escalated' || (r.status === 'done' && r.due_at && r.done_at > r.due_at)));
-  if (F.de_team && F.de_team !== 'All') list = list.filter((r) => r.team === F.de_team.toLowerCase());
-  list = list.filter((r) => inPeriod('de', r.due_at));
-  const all = reqs();
-  const rows = list.map((r) => [nm(r.cand.name, r.cand.technology), teamLabel(r), r.deadline_h + ' h', r.state === 'escalated' ? toneTag(dur(now() - r.due_at) + ' late', 'r') : toneTag('Closed · ' + dur(r.done_at - r.due_at) + ' late', 'n'),
-    r.esc_level === 'admin' ? tag('Admin', '#fee2e2', '#991b1b') : r.state === 'escalated' ? tag('Manager') : '-', r.extended_h ? `+${r.extended_h} h · ${esc(r.extend_reason)}` : '<span class="muted">Not extended</span>', r.state === 'escalated' ? escAction(r) : btn('View', 'view', { c: r.cand.id }, 'bs')]);
-  const month = new Date(now()); month.setDate(1); month.setHours(0, 0, 0, 0);
-  return {
-    title: 'Escalations', sub: `Resumes past their deadline. After ${S.settings.admin_after_h} h late they also go to Admin.`,
-    kpis: [kpi('Open', all.filter((r) => r.state === 'escalated').length, 'Need action now', null, '', true), kpi('With Admin', all.filter((r) => r.esc_level === 'admin').length, `${S.settings.admin_after_h} h past deadline`), kpi('Closed this month', all.filter((r) => r.status === 'done' && r.due_at && r.done_at > r.due_at && r.done_at > month.getTime()).length, 'Done after the deadline'), kpi('Extensions used', all.filter((r) => r.extended_h).length, 'One per request')],
-    body: filters(fseg('Show', 'de_show', ['Open', 'Closed', 'All']), fseg('Resume team', 'de_team', ['All', 'Internal', 'External']), periodFilters('de')) + card('Escalated resumes', '', table(['Candidate', 'Team', 'Deadline', 'Late by', 'Level', 'Extension', ''], rows, 960)),
+    kpis: [kpi('External open', list.length, 'Across all stages'), kpi('In progress', list.filter((r) => r.status === 'accepted').length, '48-hour target from assignment')],
+    body: filters(periodFilters('dx')) + row(col(card('External candidates', `${list.length} open`, list.length ? `<div class="list">${list.map((r) => `<div class="li click ${cur && r.id === cur.id ? 'on' : ''}" data-act="pick-ext" data-c="${r.cand.id}">${nm(r.cand.name, r.cand.technology)}<span style="margin-left:auto">${st(r.status)}</span></div>`).join('')}</div>` : empty('Nothing open.')), 'w1'),
+      col(card('Update timeline', cur ? 'Current status: ' + C[cur.status][3] : '', panel), 'w2')),
   };
 };
 
@@ -474,19 +456,17 @@ function salesKpis() {
   const done = c.filter((x) => x.status === 'done').length;
   const changes = c.reduce((n, candidate) => n + candidate.requests.filter((r) => r.type === 'change' && r.status !== 'done').length, 0);
   return [kpi('Added this month', c.filter((x) => x.created_at >= m.getTime()).length, 'By your team'), kpi('With resume team', c.filter((x) => x.status === 'accepted').length, 'Assigned to a resume team'),
-    kpi('Done', done, 'Resume work complete', pct(done, c.length), '#16a34a'), kpi('Change requests', changes, 'Open on your candidates'), kpi('Escalated', c.filter((x) => x.status === 'escalated').length, 'Your candidates only', null, '', true)];
+    kpi('Done', done, 'Resume work complete', pct(done, c.length), '#16a34a'), kpi('Change requests', changes, 'Open on your candidates')];
 }
 VIEWS.sales = () => {
   const c = cands(); const weeks = lastNWeeks(6);
   const techs = Object.entries(c.reduce((a, x) => ((a[x.technology] = (a[x.technology] || 0) + 1), a), {})).sort((a, b) => b[1] - a[1]).slice(0, 6);
-  const escs = c.filter((x) => x.status === 'escalated');
   const updates = c.flatMap((candidate) => candidate.events.map((event) => ({ ...event, candidate })))
     .sort((a, b) => b.at - a.at || b.id - a.id).slice(0, 10);
   return {
     title: `Hi ${esc(ME.name.split(' ')[0])}`, sub: 'How your closed candidates are moving through the resume desk.', kpis: salesKpis(), action: '<a class="btn bp bl" href="#/sales-add">+ Add candidate</a>',
     body: row(col(card('Added vs done', 'Per week', area(perWeek(c.map((x) => x.created_at), weeks), perWeek(c.flatMap((x) => x.requests.filter((r) => r.done_at).map((r) => r.done_at)), weeks), weeks.map(weekLabel), 'Added', 'Done')), 'w2'), col(card('By technology', 'Your candidates', hbars(techs)), 'w1'))
-      + row(col(card('Escalations', 'Only your candidates', escs.length ? escs.map((x) => escRow(`${esc(x.name)} · ${esc(x.technology)}`, `Resume is ${dur(now() - x.current.due_at)} past its ${x.current.deadline_h} h deadline. The resume desk is on it.`, 'Escalated')).join('') : empty('None of your candidates are late.'))),
-        col(card('Recent candidates', '', c.length ? `<div class="list">${c.slice(0, 5).map((x) => `<div class="li click" data-act="view" data-c="${x.id}">${nm(x.name, `${x.technology} · ${ago(x.created_at)}`, true)}<span style="margin-left:auto">${st(x.status)}</span></div>`).join('')}</div>` : empty('No candidates yet. Add your first one.'), '<a class="btn bs" href="#/sales-list">See all</a>')))
+      + card('Recent candidates', '', c.length ? `<div class="list">${c.slice(0, 5).map((x) => `<div class="li click" data-act="view" data-c="${x.id}">${nm(x.name, `${x.technology} · ${ago(x.created_at)}`, true)}<span style="margin-left:auto">${st(x.status)}</span></div>`).join('')}</div>` : empty('No candidates yet. Add your first one.'), '<a class="btn bs" href="#/sales-list">See all</a>')
       + card('Latest updates', 'Live activity on candidates added by you and your team', updates.length ? `<div class="list">${updates.map((event) => `<div class="li"><div style="flex:1"><b>${esc(event.candidate.name)}</b><div class="muted" style="font-size:13px">${esc(salesEventText(event))}</div></div><small class="muted">${when(event.at)}</small></div>`).join('')}</div>` : empty('No updates yet.'), '<a class="btn bs" href="#/sales-list">See all</a>'),
   };
 };
@@ -532,8 +512,8 @@ VIEWS['sales-list'] = () => {
   list = list.filter((c) => inPeriod('sl', c.created_at));
   return {
     title: 'My candidates', sub: 'Everything your team has added, with its current status.', kpis: salesKpis(), action: '<a class="btn bp bl" href="#/sales-add">+ Add candidate</a>',
-    body: filters(fseg('Status', 'sl_st', ['All', 'Unassigned', 'accepted', 'Done', 'Escalated'], ['All', 'Unassigned', 'Deadline running', 'Done', 'Escalated']), periodFilters('sl'))
-      + card('Candidates', `${list.length} shown`, table(['Candidate', 'Technology', 'Added by', 'Latest request', 'Status', 'Deadline', 'Latest resume', 'Marketing', ''], list.map((c) => {
+    body: filters(fseg('Status', 'sl_st', ['All', 'Unassigned', 'accepted', 'Done'], ['All', 'Unassigned', 'Deadline running', 'Done']), periodFilters('sl'))
+      + card('Candidates', `${list.length} shown`, table(['Candidate', 'Technology', 'Added by', 'Latest request', 'Status', 'Time', 'Latest resume', 'Marketing', ''], list.map((c) => {
         const latest = latestFinal(c);
         const request = c.current && c.current.type === 'change' ? tag('Change requested', '#fef3c7', '#92400e') : typeTag(c.current);
         const resume = latest ? `${tag('v' + latest.version)} ${fileLink(latest)}` : '<span class="muted">-</span>';
@@ -546,23 +526,25 @@ VIEWS['sales-list'] = () => {
 // Resume team lists: own requests by default (Change 3), whole team on request
 function rtList(all) { const rs = reqs().filter((r) => r.team === 'internal'); return all ? rs : rs.filter((r) => r.assignee_id === ME.id); }
 function rtKpis() {
-  const rs = rtList(); const wk = now() - 7 * DAY;
-  return [kpi('Assigned today', rs.filter((r) => r.assigned_at >= new Date(now()).setHours(0, 0, 0, 0)).length, '48-hour deadline starts immediately'), kpi('Deadline running', rs.filter((r) => r.state === 'accepted').length, 'Within 48 hours'),
-    kpi('Due in 6 h', rs.filter((r) => r.state === 'accepted' && r.due_at - now() < 6 * H).length, 'Finish these first', null), kpi('Done this week', rs.filter((r) => r.status === 'done' && r.done_at > wk).length, 'Sent to marketing', onTime(rs.filter((r) => r.done_at > wk)), '#16a34a'),
-    kpi('Escalated', rs.filter((r) => r.state === 'escalated').length, 'Past deadline', null, '', true)];
+  const rs = rtList(); const wk = now() - 7 * DAY; const t = now();
+  return [kpi('Assigned today', rs.filter((r) => r.assigned_at >= new Date(t).setHours(0, 0, 0, 0)).length, '48-hour target starts immediately'),
+    kpi('In progress', rs.filter((r) => r.status === 'accepted').length, 'Assigned to you'),
+    kpi('Over 48 h', rs.filter((r) => r.status === 'accepted' && r.accepted_at && t - r.accepted_at > RESUME_DEADLINE_H * H).length, 'Past 48-hour target'),
+    kpi('Done this week', rs.filter((r) => r.status === 'done' && r.done_at > wk).length, 'Done within 48 h', onTime(rs.filter((r) => r.done_at > wk)), '#16a34a')];
 }
 VIEWS.rt = () => {
   const rs = rtList(); const days = lastNDays(7); const t = now();
-  const acc = rs.filter((r) => r.state === 'accepted');
-  const b = [['Under 6 h left', acc.filter((r) => r.due_at - t < 6 * H), '#fff7ed', '#c2410c'], ['6 to 24 h left', acc.filter((r) => r.due_at - t >= 6 * H && r.due_at - t < 24 * H), '#fefce8', '#a16207'], ['More than 24 h', acc.filter((r) => r.due_at - t >= 24 * H), '#f0fdf4', '#15803d']];
-  const escs = rs.filter((r) => r.state === 'escalated');
-  const deadlineHours = [...new Set([...rs.map((r) => r.deadline_h).filter(Boolean), RESUME_DEADLINE_H])].sort((a, b) => a - b);
-  const mix = deadlineHours.map((h, i) => [h + ' h', rs.filter((r) => r.deadline_h === h).length, ['#f59e0b', '#2342ff', '#a78bfa', '#0ea5e9', '#16a34a'][i % 5]]);
+  const acc = rs.filter((r) => r.status === 'accepted');
+  const elapsed = (r) => t - (r.accepted_at || r.assigned_at || r.created_at || t);
+  const b = [
+    ['Under 36 h', acc.filter((r) => elapsed(r) < 36 * H), '#f0fdf4', '#15803d'],
+    ['36 to 48 h', acc.filter((r) => elapsed(r) >= 36 * H && elapsed(r) <= RESUME_DEADLINE_H * H), '#fefce8', '#a16207'],
+    ['Over 48 h', acc.filter((r) => elapsed(r) > RESUME_DEADLINE_H * H), '#f1f5f9', '#475569'],
+  ];
   return {
-    title: 'Resume team', sub: 'Your workload, deadlines and anything running late.', kpis: rtKpis(),
+    title: 'Resume team', sub: 'Your workload and how long active resumes have been running.', kpis: rtKpis(),
     body: row(col(card('Done per day', 'Last 7 days, against what arrived', area(perDay(rs.filter((r) => r.done_at).map((r) => r.done_at), days), perDay(rs.map((r) => r.assigned_at || r.created_at), days), days.map(day), 'Done', 'Arrived')), 'w2'),
-      col(card('Time left', 'Assigned resumes', `<div class="list">${b.map(([l, list, bg, fg]) => `<div class="li" style="background:${bg};border:0"><div class="hd" style="font-size:28px;font-weight:800;color:${fg};width:40px">${list.length}</div><div style="flex:1"><b>${l}</b><div class="muted" style="font-size:12px">${list.map((r) => esc(r.cand.name)).join(', ') || 'None'}</div></div></div>`).join('')}</div>`), 'w1'))
-      + row(col(card('Escalations', 'Your team', escs.length ? escs.map((r) => escRow(`${esc(r.cand.name)} · ${esc(r.cand.technology)}`, `${r.deadline_h} h deadline passed ${dur(t - r.due_at)} ago`, 'Escalated', btn('Upload now', 'done', { r: r.id }))).join('') : empty('Nothing late. Nice work.'))), col(card('Deadline mix', 'All assigned so far', donut(mix, mix.reduce((s, m) => s + m[1], 0), 'assigned')))),
+      col(card('Time', 'Active resumes', `<div class="list">${b.map(([l, list, bg, fg]) => `<div class="li" style="background:${bg};border:0"><div class="hd" style="font-size:28px;font-weight:800;color:${fg};width:40px">${list.length}</div><div style="flex:1"><b>${l}</b><div class="muted" style="font-size:12px">${list.map((r) => esc(r.cand.name)).join(', ') || 'None'}</div></div></div>`).join('')}</div>`), 'w1')),
   };
 };
 VIEWS['rt-queue'] = () => {
@@ -570,77 +552,21 @@ VIEWS['rt-queue'] = () => {
   let list = rtList(F.rq_scope === 'team').filter((r) => matchQ(r.cand) && (show === 'Open' ? r.status !== 'done' : r.status === 'done'));
   if (F.rq_type && F.rq_type !== 'all') list = list.filter((r) => r.type === F.rq_type);
   list = list.filter((r) => inPeriod('rq', r.created_at));
-  list.sort((a, b) => (a.due_at || 9e15) - (b.due_at || 9e15));
+  list.sort((a, b) => (a.accepted_at || a.assigned_at || 9e15) - (b.accepted_at || b.assigned_at || 9e15));
   return {
-    title: 'My queue', sub: 'The 48-hour deadline starts as soon as a task is assigned. Upload the final resume when ready.', kpis: rtKpis(),
+    title: 'My queue', sub: 'The 48-hour target starts as soon as a task is assigned. Upload the final resume when ready.', kpis: rtKpis(),
     body: filters(...(has('desk.manage') ? [fseg('Assign to', 'rq_scope', ['mine', 'team'], ['Mine', 'Whole team'])] : []), fseg('Show', 'rq_show', ['Open', 'Done']), sel('rq_type', 'Request', [['all', 'All'], ['new', 'New lead'], ['change', 'Change']]), periodFilters('rq'))
-      + card('Assigned to us', 'Sorted by time left', table(['Candidate', 'Technology', 'Request', 'Status', 'Time left', ''], list.map((r) => [nm(r.cand.name, 'Internal request'), esc(r.cand.technology) + (r.tech_change ? ' ' + tag('Tech change', '#fff7ed', '#9a3412') : ''), typeTag(r), st(r.state), dueTag(r),
+      + card('Assigned to us', 'Oldest first', table(['Candidate', 'Technology', 'Request', 'Status', 'Time', ''], list.map((r) => [nm(r.cand.name, 'Internal request'), esc(r.cand.technology) + (r.tech_change ? ' ' + tag('Tech change', '#fff7ed', '#9a3412') : ''), typeTag(r), st(r.status), dueTag(r),
         r.status === 'accepted' && r.assignee_id === ME.id ? btn('Upload resume', 'done', { r: r.id }) : btn('View', 'view', { c: r.cand.id }, 'bs')]), 860)),
   };
 };
 
-// ---------- ESCALATIONS (shared) ----------
-// One list of every escalation, open or resolved, worked out from the candidates the user can see.
-function escItems(list, srOnly) {
-  const out = []; const t = now(); const lim = S.settings.sr_assign_h * H;
-  for (const c of list) {
-    for (const r of c.requests) {
-      if (!r.due_at) continue;
-      const open = r.state === 'escalated', late = r.status === 'done' && r.done_at > r.due_at;
-      if (!open && !late) continue;
-      out.push({ c, r, kind: r.type === 'change' ? 'change' : 'desk', open, late: (open ? t : r.done_at) - r.due_at, at: r.due_at,
-        title: r.type === 'change' ? 'Change request past its deadline' : 'Resume past its deadline',
-        where: `Resume desk · ${r.team === 'external' ? 'External' : 'Internal'}${r.assignee_name ? ' · ' + r.assignee_name : ''} · ${r.deadline_h} h deadline${r.extended_h ? ` (+${r.extended_h} h extension)` : ''}`,
-        level: open ? (r.esc_level === 'admin' ? 'Admin' : 'Manager') : 'Resolved' });
-    }
-    if (c.profile_at && !srOnly) {
-      const waited = (c.sr_id ? c.sr_at : t) - c.profile_at;
-      if (waited > lim) out.push({ c, kind: 'sr', open: !c.sr_id, late: waited - lim, at: c.profile_at + lim, title: 'Not given to an SR in time',
-        where: `Marketing · ${c.mm_name || ''}'s team${c.tl_name ? ' · TL ' + c.tl_name : ''} · limit ${S.settings.sr_assign_h} h`, level: c.sr_id ? 'Resolved' : 'Marketing' });
-    }
-  }
-  return out.sort((a, b) => b.open - a.open || b.late - a.late);
-}
-const lc = (t) => t.charAt(0).toLowerCase() + t.slice(1);
-const openEsc = (list, srOnly) => escItems(list, srOnly).filter((e) => e.open);
-const mmList = () => cands().filter((c) => c.mm_id === ME.id);
-const LEVEL = { Admin: ['#fee2e2', '#991b1b'], Manager: ['#fee2e2', '#b91c1c'], Marketing: ['#fef3c7', '#92400e'], Resolved: ['#dcfce7', '#166534'] };
-function escAct(e, assignTab) {
-  const a = [];
-  if (e.open && e.kind === 'sr' && assignTab) a.push(`<a class="btn bp" href="#/${assignTab}">Assign SR</a>`);
-  if (e.open && e.kind !== 'sr' && has('desk.manage') && !e.r.extended_h) a.push(btn('Extend once', 'extend', { r: e.r.id }, 'bs'));
-  a.push(btn('View', 'view', { c: e.c.id }, 'bs'));
-  return `<div class="acts">${a.join('')}</div>`;
-}
-function escView(key, list, { title, sub, assignTab, srOnly, who }) {
-  const all = escItems(list, srOnly).filter((e) => matchQ(e.c) && inPeriod(key, e.at));
-  const show = F[key + '_show'] || 'Open'; const type = F[key + '_type'] || 'all';
-  let rows = all.filter((e) => (show === 'Open' ? e.open : show === 'Resolved' ? !e.open : true));
-  if (type !== 'all') rows = rows.filter((e) => e.kind === type);
-  const open = all.filter((e) => e.open); const m = new Date(now()); m.setDate(1); m.setHours(0, 0, 0, 0);
-  const types = [['all', 'All types'], ['desk', 'Resume past deadline'], ['change', 'Change request late'], ...(srOnly ? [] : [['sr', 'Not given to an SR']])];
-  return {
-    title, sub,
-    kpis: [kpi('Open', open.length, 'Need action now', null, '', true), kpi('Longest open', open.length ? dur(Math.max(...open.map((e) => e.late))) : '-', 'Late by'),
-      kpi('At Admin level', open.filter((e) => e.level === 'Admin').length, `${S.settings.admin_after_h} h past deadline`), kpi('Resolved this month', all.filter((e) => !e.open && e.at >= m.getTime()).length, 'Closed after being late')],
-    body: filters(fseg('Show', key + '_show', ['Open', 'Resolved', 'All']), sel(key + '_type', 'Type', types), periodFilters(key))
-      + (show !== 'Resolved' && open.length ? `<div class="list">${open.filter((e) => type === 'all' || e.kind === type).slice(0, 3).map((e) => escRow(`${esc(e.c.name)} · ${lc(e.title)}`, `${esc(e.where)} · late by ${dur(e.late)}${who ? ' · ' + who(e) : ''}`, e.level, escAct(e, assignTab), e.kind === 'sr' ? 'a' : 'r')).join('')}</div>` : '')
-      + card(show === 'Open' ? 'Open escalations' : show === 'Resolved' ? 'Resolved escalations' : 'All escalations', `${rows.length} shown · updates live`,
-        rows.length ? table(['Candidate', 'Issue', 'Since', 'Late by', 'Level', ''], rows.map((e) => [nm(e.c.name, e.c.technology), `<b style="font-size:13px">${e.title}</b><div class="muted" style="font-size:12px">${esc(e.where)}</div>`, when(e.at), toneTag(dur(e.late), e.open ? 'r' : 'n'), tag(e.level, ...LEVEL[e.level]), escAct(e, assignTab)]), 980)
-          : empty(show === 'Open' ? 'No open escalations. Everything is on time.' : 'Nothing here yet.')),
-  };
-}
-VIEWS['admin-escalations'] = () => escView('ae', cands(), { title: 'Escalations', sub: 'Every escalation in the company: resume desk and marketing.', who: (e) => (e.kind === 'sr' ? 'owner: ' + (e.c.tl_name || e.c.mm_name || '-') : 'owner: Manager') });
-VIEWS['mm-escalations'] = () => escView('me', mmList(), { title: 'Escalations', sub: 'Late resumes headed to your team, and profiles not given to an SR in time.', assignTab: 'mm-profiles' });
-VIEWS['tl-escalations'] = () => escView('te', mine('tl_id'), { title: 'Escalations', sub: 'Profiles in your team that are late. Escalated to you and your marketing manager.', assignTab: 'tl-profiles' });
-VIEWS['sr-escalations'] = () => escView('se', mine('sr_id'), { title: 'Escalations', sub: 'Your profiles whose change requests are past their deadline at the resume desk.', srOnly: true });
-
 // ---------- MARKETING MANAGER ----------
 function mine(field) { return cands().filter((c) => c[field] === ME.id); }
 function mmKpis(field) {
-  const list = mine(field); const escList = field === 'mm_id' ? mmList() : list;
+  const list = mine(field);
   return [kpi(field === 'mm_id' ? 'Needs SR' : 'To assign', list.filter((c) => !c.sr_id).length, field === 'mm_id' ? 'Assign an SR from View' : 'Give these to an SR'), kpi('With SRs', list.filter((c) => c.profile_status === 'with_sr').length, 'Active profiles'),
-    kpi('Change requests', list.filter((c) => c.profile_status === 'change').length, 'Open'), kpi('Escalated', openEsc(escList).length, 'Need your action', null, '', true)];
+    kpi('Change requests', list.filter((c) => c.profile_status === 'change').length, 'Open')];
 }
 function teamPeople() {
   if (has('profile.assign')) { const tls = S.users.filter((u) => u.reports_to === ME.id && isTL(u) && u.active); const srs = S.users.filter((u) => u.active && isSR(u) && (u.reports_to === ME.id || tls.some((t) => t.id === u.reports_to))); return { tls, srs }; }
@@ -659,7 +585,7 @@ function assignCell(c) {
   }
   return `<div class="acts"><select class="sel" data-assign-sel="${c.id}" aria-label="Assign to"><option value="">Choose ${isMM ? 'TL or SR' : 'SR'}</option>${opts.join('')}</select>${btn(c.sr_id ? 'Reassign' : 'Assign', 'assign-profile', { c: c.id }, c.sr_id ? 'bs' : 'bp')}</div>`;
 }
-const profStatus = (c) => (c.mkt_escalated ? st('escalated', 'Needs SR · ' + dur(now() - c.profile_at)) : c.open_request && c.open_request.state === 'escalated' ? st('escalated', 'Change late') : st(c.profile_status));
+const profStatus = (c) => st(c.profile_status);
 function profileTable(list) {
   return table(['Candidate', 'Technology', 'Resume', 'Assigned to', 'Status', ''], list.map((c) => {
     const f = latestFinal(c);
@@ -672,41 +598,38 @@ function profileTable(list) {
 }
 VIEWS.mm = () => {
   const list = mine('mm_id'); const weeks = lastNWeeks(6);
-  const e = openEsc(mmList());
   const bySr = Object.entries(list.filter((c) => c.sr_id).reduce((a, c) => ((a[c.sr_name] = (a[c.sr_name] || 0) + 1), a), {})).sort((a, b) => b[1] - a[1]);
   const techs = Object.entries(list.reduce((a, c) => ((a[c.technology] = (a[c.technology] || 0) + 1), a), {})).sort((a, b) => b[1] - a[1]);
   const colsT = ['#2342ff', '#7c9bff', '#a78bfa', '#0ea5e9', '#cbd5e1'];
   const top = techs.slice(0, 4).map(([t, n], i) => [t, n, colsT[i]]); const rest = techs.slice(4).reduce((s, x) => s + x[1], 0); if (rest) top.push(['Other', rest, colsT[4]]);
   return {
     title: `${esc(ME.name)}'s team`, sub: 'Profiles arriving from the resume desk, and what needs your push.', kpis: mmKpis('mm_id'),
-    body: row(col(card('Escalations', `${e.length} open · escalated to you and your TL`, e.length ? e.slice(0, 4).map((x) => escRow(`${esc(x.c.name)} · ${lc(x.title)}`, `${esc(x.where)} · late by ${dur(x.late)}`, x.level, escAct(x, 'mm-profiles'), x.kind === 'sr' ? 'a' : 'r')).join('') : empty('Nothing escalated.'), '<a class="btn bs" href="#/mm-escalations">Open</a>')),
-      col(card('Profiles received', 'Per week', cols(perWeek(list.map((c) => c.profile_at), weeks), weeks.map(weekLabel)))))
+    body: card('Profiles received', 'Per week', cols(perWeek(list.map((c) => c.profile_at), weeks), weeks.map(weekLabel)))
       + row(col(card('Profiles per SR', 'Active', hbars(bySr))), col(card('By technology', 'All your profiles', donut(top, list.length, 'profiles')))),
   };
 };
 VIEWS['mm-profiles'] = () => {
   let list = mine('mm_id').filter(matchQ);
   const show = F.mp_show || 'All';
-  if (show === 'Needs SR') list = list.filter((c) => !c.sr_id); if (show === 'With SR') list = list.filter((c) => c.profile_status === 'with_sr'); if (show === 'Change requested') list = list.filter((c) => c.profile_status === 'change'); if (show === 'Escalated') list = list.filter((c) => c.mkt_escalated || (c.open_request && c.open_request.state === 'escalated'));
+  if (show === 'Needs SR') list = list.filter((c) => !c.sr_id); if (show === 'With SR') list = list.filter((c) => c.profile_status === 'with_sr'); if (show === 'Change requested') list = list.filter((c) => c.profile_status === 'change');
   if (F.mp_tl && F.mp_tl !== 'all') list = list.filter((c) => String(c.tl_id) === F.mp_tl);
   if (F.mp_sr && F.mp_sr !== 'all') list = list.filter((c) => String(c.sr_id) === F.mp_sr);
   list = list.filter((c) => inPeriod('mp', c.profile_at));
   const { tls, srs } = teamPeople();
   return {
     title: 'Profiles', sub: 'One list for everything. Use the filters to narrow it down.', kpis: mmKpis('mm_id'),
-    body: filters(fseg('Show', 'mp_show', ['All', 'Needs SR', 'With SR', 'Change requested', 'Escalated']), sel('mp_tl', 'Team lead', [['all', 'All TLs'], ...tls.map((u) => [String(u.id), u.name])]), sel('mp_sr', 'SR', [['all', 'All SRs'], ...srs.map((u) => [String(u.id), u.name])]), periodFilters('mp'))
+    body: filters(fseg('Show', 'mp_show', ['All', 'Needs SR', 'With SR', 'Change requested']), sel('mp_tl', 'Team lead', [['all', 'All TLs'], ...tls.map((u) => [String(u.id), u.name])]), sel('mp_sr', 'SR', [['all', 'All SRs'], ...srs.map((u) => [String(u.id), u.name])]), periodFilters('mp'))
       + card('Profiles', `${list.length} shown`, profileTable(list), exportButtons(list)),
   };
 };
 
 // ---------- MARKETING TL ----------
 VIEWS.tl = () => {
-  const list = mine('tl_id'); const weeks = lastNWeeks(6); const e = openEsc(list);
+  const list = mine('tl_id'); const weeks = lastNWeeks(6);
   const srs = teamPeople().srs; const load = srs.map((u) => [u.name, list.filter((c) => c.sr_id === u.id).length]).sort((a, b) => b[1] - a[1]);
   return {
-    title: `${esc(ME.name)}'s desk`, sub: 'Your SRs, their load, and anything escalated to you.', kpis: mmKpis('tl_id'),
-    body: row(col(card('Escalations', `${e.length} open · escalated to you and your marketing manager`, e.length ? e.slice(0, 4).map((x) => escRow(`${esc(x.c.name)} · ${lc(x.title)}`, `${esc(x.where)} · late by ${dur(x.late)}`, x.level, escAct(x, 'tl-profiles'), x.kind === 'sr' ? 'a' : 'r')).join('') : empty('Nothing escalated.'), '<a class="btn bs" href="#/tl-escalations">Open</a>')), col(card('SR workload', 'Active profiles', hbars(load))))
-      + card('Given to SRs', 'Per week', cols(perWeek(list.filter((c) => c.sr_at).map((c) => c.sr_at), weeks), weeks.map(weekLabel))),
+    title: `${esc(ME.name)}'s desk`, sub: 'Your SRs and their active profile load.', kpis: mmKpis('tl_id'),
+    body: row(col(card('SR workload', 'Active profiles', hbars(load))), col(card('Given to SRs', 'Per week', cols(perWeek(list.filter((c) => c.sr_at).map((c) => c.sr_at), weeks), weeks.map(weekLabel))))),
   };
 };
 VIEWS['tl-profiles'] = () => {
@@ -728,7 +651,7 @@ VIEWS['tl-profiles'] = () => {
 };
 
 // ---------- SR ----------
-function srKpis() { const l = mine('sr_id'); return [kpi('My profiles', l.length, 'Active'), kpi('New this week', l.filter((c) => c.sr_at > now() - 7 * DAY).length, 'Given to you'), kpi('Change requests', l.filter((c) => c.profile_status === 'change').length, 'Open'), kpi('Escalated', openEsc(l, true).length, 'Change requests past deadline', null, '', true)]; }
+function srKpis() { const l = mine('sr_id'); return [kpi('My profiles', l.length, 'Active'), kpi('New this week', l.filter((c) => c.sr_at > now() - 7 * DAY).length, 'Given to you'), kpi('Change requests', l.filter((c) => c.profile_status === 'change').length, 'Open')]; }
 VIEWS.sr = () => {
   const list = mine('sr_id').filter((c) => matchQ(c) && inPeriod('sr', c.sr_at));
   return {
@@ -747,7 +670,7 @@ VIEWS['sr-change'] = () => {
   return {
     title: 'Change requests', sub: 'Attach the latest resume and complete the Candidate Resume Alteration Template.', kpis: srKpis(),
     body: row(col(card('Raise change request', 'Candidate Resume Alteration Template · fields 1 to 3 come from the profile', form, '', 'border:2px solid #b9c6ff'), 'w2'),
-      col(card('My requests', '', mineReq.length ? `<div class="list">${mineReq.map((r) => `<div class="li">${nm(r.cand.name, 'Raised ' + ago(r.created_at))}<span style="margin-left:auto" class="acts">${st(r.state)}${r.state === 'accepted' || r.state === 'escalated' ? dueTag(r) : ''}</span></div>`).join('')}</div>` : empty('No requests yet.')), 'w1')),
+      col(card('My requests', '', mineReq.length ? `<div class="list">${mineReq.map((r) => `<div class="li">${nm(r.cand.name, 'Raised ' + ago(r.created_at))}<span style="margin-left:auto" class="acts">${st(r.status)}${r.status === 'accepted' ? dueTag(r) : ''}</span></div>`).join('')}</div>` : empty('No requests yet.')), 'w1')),
     after: () => {
       const f = document.getElementById('chform'); if (!f) return;
       document.getElementById('chpick').addEventListener('change', (e) => { UI.changeFor = Number(e.target.value); render(); });
@@ -765,29 +688,26 @@ function adminKpis() {
   const c = cands(); const rs = reqs(); const m = new Date(now()); m.setDate(1); m.setHours(0, 0, 0, 0);
   const active = S.users.filter((u) => u.active).length;
   return [kpi('Candidates', c.length, 'All time'), kpi('In progress', rs.filter((r) => r.status === 'accepted').length, 'Assigned to a resume team'),
-    kpi('Done this month', rs.filter((r) => r.done_at >= m.getTime()).length, 'Resume work complete', onTime(rs.filter((r) => r.done_at >= m.getTime())), '#16a34a'),
-    kpi('Escalated', rs.filter((r) => r.state === 'escalated').length + c.filter((x) => x.mkt_escalated).length, 'Desk and marketing', null, '', true),
+    kpi('Done this month', rs.filter((r) => r.done_at >= m.getTime()).length, 'Done within 48 h', onTime(rs.filter((r) => r.done_at >= m.getTime())), '#16a34a'),
     kpi('Change requests', rs.filter((r) => r.type === 'change' && r.status !== 'done').length, 'Open'), kpi('Online now', S.online.length, `Of ${active} active users`, pct(S.online.length, active), '#0ea5e9')];
 }
 VIEWS.admin = () => {
   const c = cands(); const rs = reqs(); const weeks = lastNWeeks(7);
   const open = c.filter((x) => x.status !== 'done');
-  const where = [['Unassigned', 'unassigned', '#94a3b8'], ['Assigned', 'accepted', '#7c3aed'], ['Escalated', 'escalated', '#dc2626']].map(([l, k, col]) => [l, open.filter((x) => x.status === k).length, col]);
-  const escs = [...rs.filter((r) => r.state === 'escalated').map((r) => escRow(`${esc(r.cand.name)} · ${teamLabel(r)}`, `${dur(now() - r.due_at)} past ${r.deadline_h} h deadline · ${r.esc_level === 'admin' ? 'now with Admin' : 'with Manager'}`, r.esc_level === 'admin' ? 'Admin' : 'Manager', btn('View', 'view', { c: r.cand.id }, 'bs'))),
-    ...c.filter((x) => x.mkt_escalated).map((x) => escRow(`${esc(x.name)} · ${esc(x.mm_name)}'s team`, `Not given to an SR in ${dur(now() - x.profile_at)}`, 'Marketing', btn('View', 'view', { c: x.id }, 'bs'), 'a'))];
+  const where = [['Unassigned', 'unassigned', '#94a3b8'], ['Assigned', 'accepted', '#7c3aed']].map(([l, k, col]) => [l, open.filter((x) => x.status === k).length, col]);
   const avg = (l) => (l.length ? dur(l.reduce((s, x) => s + x, 0) / l.length) : '-');
   const teamRows = [['internal', 'Internal'], ['external', 'External']].map(([t, l]) => { const d = rs.filter((r) => r.team === t && r.status === 'done'); const o = onTime(d); return [l, d.length, o === null ? '-' : toneTag(o + '%', o >= 80 ? 'g' : 'a'), avg(d.filter((r) => r.accepted_at).map((r) => r.done_at - r.accepted_at))]; })
     .concat(S.users.filter((u) => u.perms.includes('profile.assign')).map((u) => { const l = c.filter((x) => x.mm_id === u.id); return [esc(u.name) + "'s team", l.length + ' profiles', '-', avg(l.filter((x) => x.sr_at).map((x) => x.sr_at - x.profile_at)) + ' to SR']; }));
   return {
     title: 'Admin overview', sub: 'Everything across sales, the resume desk and marketing.', kpis: adminKpis(),
     body: row(col(card('Flow', 'Candidates added vs resumes done, per week', area(perWeek(c.map((x) => x.created_at), weeks), perWeek(rs.filter((r) => r.done_at).map((r) => r.done_at), weeks), weeks.map(weekLabel), 'Added', 'Done')), 'w2'), col(card('Where they are now', 'All open candidates', donut(where, open.length, 'open')), 'w1'))
-      + row(col(card('All escalations', `${escs.length} open, every level`, escs.length ? escs.join('') : empty('Nothing escalated anywhere.'), '<a class="btn bs" href="#/admin-escalations">Open</a>')), col(card('Team performance', 'All time', table(['Team', 'Done', 'On time', 'Avg time'], teamRows, 460)))) + workloadCard(),
+      + card('Team performance', 'All time', table(['Team', 'Done', 'Done within 48 h', 'Avg time'], teamRows, 460)) + workloadCard(),
   };
 };
 function timeline(c) {
   const col = { Added: '#94a3b8', Sent: '#0ea5e9', Reassigned: '#0ea5e9', Accepted: '#7c3aed', Done: '#16a34a', Extended: '#f59e0b', 'Change requested': '#f59e0b', 'Given to SR': '#16a34a', 'Given to TL': '#4f46e5' };
   const ev = c.events;
-  return ev.length ? `<div class="tl">${ev.map((e, i) => `<div class="it"><div class="ln"><span style="background:${col[e.action] || '#94a3b8'};box-shadow:0 0 0 4px ${(col[e.action] || '#94a3b8')}22"></span>${i < ev.length - 1 ? '<i></i>' : ''}</div><div class="tx"><b>${esc(e.action)}</b><div>${when(e.at)} · ${esc(e.actor_name || '')}${e.detail ? ' · ' + esc(e.detail) : ''}</div></div></div>`).join('')}${c.status === 'escalated' ? `<div class="it"><div class="ln"><span style="background:#dc2626"></span></div><div class="tx"><b style="color:#b91c1c">Escalated</b><div>Deadline passed ${when(c.current.due_at)}</div></div></div>` : ''}</div>` : empty('No history yet.');
+  return ev.length ? `<div class="tl">${ev.map((e, i) => `<div class="it"><div class="ln"><span style="background:${col[e.action] || '#94a3b8'};box-shadow:0 0 0 4px ${(col[e.action] || '#94a3b8')}22"></span>${i < ev.length - 1 ? '<i></i>' : ''}</div><div class="tx"><b>${esc(e.action)}</b><div>${when(e.at)} · ${esc(e.actor_name || '')}${e.detail ? ' · ' + esc(e.detail) : ''}</div></div></div>`).join('')}</div>` : empty('No history yet.');
 }
 function adminProfileActions(c) {
   const r = c.current;
@@ -796,7 +716,6 @@ function adminProfileActions(c) {
   if (r && r.team === 'external' && r.status !== 'done') actions.push(btn('Update External', 'external-update', { r: r.id }, 'bs'));
   if (r && r.status === 'accepted') actions.push(btn('Upload', 'done', { r: r.id }, 'bs'));
   if (r && r.status === 'accepted' && (has('desk.manage') || has('admin.all'))) actions.push(btn('Reassign', 'assign', { r: r.id }, 'bs'));
-  if (r && r.status === 'accepted' && r.state === 'escalated' && !r.extended_h) actions.push(btn('Extend once', 'extend', { r: r.id }, 'bs'));
   if (c.waiting_marketing) actions.push(btn('Send to marketing', 'send-marketing', { c: c.id }, 'bp'));
   if (c.mm_id) actions.push(btn('Give to TL/SR', 'admin-profile-assign', { c: c.id }, 'bs'));
   if (c.mm_id && !c.open_request) actions.push(btn('Raise change', 'change', { c: c.id }, 'bs'));
@@ -815,8 +734,8 @@ VIEWS['admin-profiles'] = () => {
   const mms = S.users.filter((u) => u.perms.includes('profile.assign'));
   return {
     title: 'All profiles', sub: 'Every candidate and its current status. Use View to see profile details and history.', kpis: adminKpis(),
-    body: filters(fseg('Status', 'ap_st', ['All', 'Unassigned', 'accepted', 'Done', 'Escalated', 'With SR'], ['All', 'Unassigned', 'Deadline running', 'Done', 'Escalated', 'With SR']), sel('ap_team', 'Resume team', [['all', 'All'], ['internal', 'Internal'], ['external', 'External']]), sel('ap_mm', 'Marketing', [['all', 'All teams'], ...mms.map((u) => [String(u.id), u.name])]), periodFilters('ap'))
-      + card('Profiles', `${list.length} shown`, table(['Candidate', 'Added by', 'Resume team', 'Marketing', 'Status', 'Deadline / waiting', 'Actions'], list.map((c) => [nm(c.name, c.technology), esc(c.created_by_name), teamLabel(c.current), esc([c.mm_name, c.tl_name, c.sr_name].filter(Boolean).join(' · ') || '-'), c.profile_status === 'with_sr' ? st('with_sr') : candidateStatus(c), c.waiting_marketing ? toneTag('Waiting ' + dur(c.marketing_wait_ms), 'a') : dueTag(c.current), adminProfileActions(c)]), 1360), exportButtons(list)),
+    body: filters(fseg('Status', 'ap_st', ['All', 'Unassigned', 'accepted', 'Done', 'With SR'], ['All', 'Unassigned', 'Deadline running', 'Done', 'With SR']), sel('ap_team', 'Resume team', [['all', 'All'], ['internal', 'Internal'], ['external', 'External']]), sel('ap_mm', 'Marketing', [['all', 'All teams'], ...mms.map((u) => [String(u.id), u.name])]), periodFilters('ap'))
+      + card('Profiles', `${list.length} shown`, table(['Candidate', 'Added by', 'Resume team', 'Marketing', 'Status', 'Time', 'Actions'], list.map((c) => [nm(c.name, c.technology), esc(c.created_by_name), teamLabel(c.current), esc([c.mm_name, c.tl_name, c.sr_name].filter(Boolean).join(' · ') || '-'), c.profile_status === 'with_sr' ? st('with_sr') : candidateStatus(c), c.waiting_marketing ? toneTag('Waiting ' + dur(c.marketing_wait_ms), 'a') : dueTag(c.current), adminProfileActions(c)]), 1360), exportButtons(list)),
   };
 };
 VIEWS['admin-users'] = () => {
@@ -865,15 +784,12 @@ VIEWS['admin-logins'] = () => {
 VIEWS['admin-settings'] = () => {
   const s = S.settings;
   return {
-    title: 'Settings', sub: 'Deadlines, escalation rules and required documents.', kpis: null,
-    body: `<form id="setform" data-guard class="row">${col(card('Deadlines and escalation', '', `<div class="field"><span>Resume deadline</span><div class="muted">Fixed at 48 hours from assignment for both Internal and External teams.</div></div>
-      <label class="field">Escalate to Admin after the deadline by (hours)<input class="inp" type="number" min="1" name="admin_after_h" value="${s.admin_after_h}"></label>
-      <label class="field">Profile must reach an SR within (hours)<input class="inp" type="number" min="1" name="sr_assign_h" value="${s.sr_assign_h}"></label>`))}
-      ${col(card('Add candidate documents', 'Labels can be renamed; required and access settings are fixed.', s.documents.map((doc) => `<label class="field">${esc(doc.key)}<input class="inp" name="document_label__${esc(doc.key)}" value="${esc(doc.label)}"></label>`).join('') + `
+    title: 'Settings', sub: 'Required documents.', kpis: null,
+    body: `<form id="setform" data-guard class="row">${col(card('Add candidate documents', 'Labels can be renamed; required and access settings are fixed.', s.documents.map((doc) => `<label class="field">${esc(doc.key)}<input class="inp" name="document_label__${esc(doc.key)}" value="${esc(doc.label)}"></label>`).join('') + `
       <div class="err" id="seterr"></div><div style="display:flex;justify-content:flex-end"><button class="btn bp bl" type="submit">Save settings</button></div>`))}</form>`,
     after: () => document.getElementById('setform').addEventListener('submit', async (e) => {
       e.preventDefault(); const fd = new FormData(e.target);
-      try { await api('/api/settings', { method: 'PUT', body: { admin_after_h: Number(fd.get('admin_after_h')), sr_assign_h: Number(fd.get('sr_assign_h')), documents: s.documents.map((doc) => ({ key: doc.key, label: fd.get('document_label__' + doc.key) })) } }); toast('Settings saved'); dirtyForm = false; await refresh(); }
+      try { await api('/api/settings', { method: 'PUT', body: { documents: s.documents.map((doc) => ({ key: doc.key, label: fd.get('document_label__' + doc.key) })) } }); toast('Settings saved'); dirtyForm = false; await refresh(); }
       catch (ex) { document.getElementById('seterr').textContent = ex.message; }
     }),
   };
@@ -1265,7 +1181,7 @@ const ACTIONS = {
     const r = findReq(d.r);
     const actions = r.status === 'accepted' ? btn('Upload final resume', 'done', { r: r.id }) : '';
     modal(`External timeline: ${esc(r.cand.name)}`, `${esc(r.cand.technology)} · ${typeTag(r)}`, candInfo(r.cand, r) +
-      `<div class="acts">${st(r.state)}${dueTag(r)}${actions}${r.status === 'accepted' && !r.extended_h ? btn('Extend once', 'extend', { r: r.id }, 'bs') : ''}</div>`,
+      `<div class="acts">${st(r.status)}${dueTag(r)}${actions}</div>`,
     { wide: true });
   },
   done: (d) => {
@@ -1273,11 +1189,6 @@ const ACTIONS = {
     const change = r.type === 'change';
     modal(`Upload final resume: ${esc(r.cand.name)}`, `${change ? `It returns to ${esc(r.cand.mm_name || r.mm_name)}'s marketing team` : 'The Manager will choose a Marketing Manager next'} · version ${r.cand.version + 1}.`, dropZone('resume', 'Final resume', 'Drop the final resume here, or browse'),
       { onSubmit: async (fd) => { await api(`/api/requests/${r.id}/done`, { method: 'POST', form: fd }); toast(change ? 'Updated resume sent back to marketing' : 'Resume done; waiting for marketing assignment'); }, submitLabel: 'Mark done' });
-  },
-  extend: (d) => {
-    const r = findReq(d.r);
-    modal(`Extend deadline: ${esc(r.cand.name)}`, 'You can extend each request once. The reason is saved in its history.', `<label class="field"><span>Add hours <span class="req">*</span></span><input class="inp" type="number" name="hours" min="1" max="168" value="24" required></label><label class="field"><span>Reason <span class="req">*</span></span><textarea class="inp" name="reason" required placeholder="e.g. waiting for the candidate's project details"></textarea></label>`,
-      { onSubmit: async (fd) => { await api(`/api/requests/${r.id}/extend`, { method: 'POST', body: Object.fromEntries(fd) }); toast('Deadline extended'); }, submitLabel: 'Extend' });
   },
   view: (d) => {
     const c = findCand(d.c);
