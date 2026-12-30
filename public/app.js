@@ -26,6 +26,29 @@ async function api(url, { method = 'GET', body, form } = {}) {
   if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
   return data;
 }
+async function uploadFilesToStorage(entries) {
+  const valid = entries.filter(([, f]) => f && f.size > 0);
+  if (!valid.length) return {};
+  for (const [, f] of valid) {
+    if (f.size > 20 * 1024 * 1024) throw new Error(`${f.name} is larger than 20 MB.`);
+  }
+  const { uploads } = await api('/api/uploads/sign', {
+    method: 'POST',
+    body: { files: valid.map(([field, f]) => ({ field, name: f.name, type: f.type, size: f.size })) },
+  });
+  const byField = {};
+  await Promise.all(valid.map(async ([field, file], idx) => {
+    const info = uploads[idx];
+    const res = await fetch(info.signedUrl, {
+      method: 'PUT',
+      headers: { 'Content-Type': file.type || 'application/octet-stream' },
+      body: file,
+    });
+    if (!res.ok) throw new Error(`Failed to upload ${file.name} (${res.status}).`);
+    byField[field] = { stored: info.stored, name: file.name, size: file.size };
+  }));
+  return byField;
+}
 const now = () => Date.now() + offset;
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const initials = (n) => String(n || '?').split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join('').toUpperCase();
@@ -499,8 +522,19 @@ VIEWS['sales-add'] = () => {
       const check = () => { b.disabled = !f.checkValidity(); };
       f.addEventListener('input', check); f.addEventListener('change', check); f.addEventListener('reset', () => setTimeout(() => { f.querySelectorAll('[data-drop]').forEach(resetDrop); check(); }));
       f.addEventListener('submit', async (e) => {
-        e.preventDefault(); b.disabled = true; b.textContent = 'Submitting...';
-        try { await api('/api/candidates', { method: 'POST', form: new FormData(f) }); toast('Candidate sent to the Manager'); dirtyForm = false; location.hash = isAdmin ? '#/admin-profiles' : '#/sales-list'; await refresh(); }
+        e.preventDefault(); b.disabled = true; b.textContent = 'Uploading...';
+        document.getElementById('adderr').textContent = '';
+        try {
+          const fd = new FormData(f);
+          const fileEntries = [...fd.entries()].filter(([k, v]) => k.startsWith('doc_') && v instanceof File && v.size > 0);
+          const uploads = await uploadFilesToStorage(fileEntries);
+          b.textContent = 'Submitting...';
+          await api('/api/candidates', {
+            method: 'POST',
+            body: { name: fd.get('name'), phone: fd.get('phone'), technology: fd.get('technology'), special: fd.get('special'), uploads },
+          });
+          toast('Candidate sent to the Manager'); dirtyForm = false; location.hash = isAdmin ? '#/admin-profiles' : '#/sales-list'; await refresh();
+        }
         catch (ex) { document.getElementById('adderr').textContent = ex.message; b.disabled = false; b.textContent = 'Submit to Manager'; }
       });
     },
@@ -676,7 +710,15 @@ VIEWS['sr-change'] = () => {
       document.getElementById('chpick').addEventListener('change', (e) => { UI.changeFor = Number(e.target.value); render(); });
       f.addEventListener('submit', async (e) => {
         e.preventDefault(); const fd = new FormData(f); const id = document.getElementById('chpick').value;
-        try { await api(`/api/candidates/${id}/change`, { method: 'POST', form: fd }); toast('Change request sent to the Manager'); dirtyForm = false; UI.changeFor = null; await refresh(); }
+        document.getElementById('cherr').textContent = '';
+        try {
+          const uploads = await uploadFilesToStorage([['resume', fd.get('resume')]]);
+          await api(`/api/candidates/${id}/change`, {
+            method: 'POST',
+            body: { name: fd.get('name'), phone: fd.get('phone'), technology: fd.get('technology'), tech_change: fd.get('tech_change'), special: fd.get('special'), uploaded: uploads.resume },
+          });
+          toast('Change request sent to the Manager'); dirtyForm = false; UI.changeFor = null; await refresh();
+        }
         catch (ex) { document.getElementById('cherr').textContent = ex.message; }
       });
     },
@@ -1188,7 +1230,11 @@ const ACTIONS = {
     const r = findReq(d.r);
     const change = r.type === 'change';
     modal(`Upload final resume: ${esc(r.cand.name)}`, `${change ? `It returns to ${esc(r.cand.mm_name || r.mm_name)}'s marketing team` : 'The Manager will choose a Marketing Manager next'} · version ${r.cand.version + 1}.`, dropZone('resume', 'Final resume', 'Drop the final resume here, or browse'),
-      { onSubmit: async (fd) => { await api(`/api/requests/${r.id}/done`, { method: 'POST', form: fd }); toast(change ? 'Updated resume sent back to marketing' : 'Resume done; waiting for marketing assignment'); }, submitLabel: 'Mark done' });
+      { onSubmit: async (fd) => {
+        const uploads = await uploadFilesToStorage([['resume', fd.get('resume')]]);
+        await api(`/api/requests/${r.id}/done`, { method: 'POST', body: { uploaded: uploads.resume } });
+        toast(change ? 'Updated resume sent back to marketing' : 'Resume done; waiting for marketing assignment');
+      }, submitLabel: 'Mark done' });
   },
   view: (d) => {
     const c = findCand(d.c);
@@ -1355,7 +1401,14 @@ const ACTIONS = {
   change: (d) => {
     const c = findCand(d.c);
     modal(`Raise change request: ${esc(c.name)}`, 'Candidate Resume Alteration Template', templateFields('m', { name: c.name, phone: c.phone, technology: c.technology, lock: true }, true),
-      { wide: true, onSubmit: async (fd) => { await api(`/api/candidates/${c.id}/change`, { method: 'POST', form: fd }); toast('Change request sent to the Manager'); }, submitLabel: 'Send to Manager' });
+      { wide: true, onSubmit: async (fd) => {
+        const uploads = await uploadFilesToStorage([['resume', fd.get('resume')]]);
+        await api(`/api/candidates/${c.id}/change`, {
+          method: 'POST',
+          body: { name: fd.get('name'), phone: fd.get('phone'), technology: fd.get('technology'), tech_change: fd.get('tech_change'), special: fd.get('special'), uploaded: uploads.resume },
+        });
+        toast('Change request sent to the Manager');
+      }, submitLabel: 'Send to Manager' });
   },
   'role-edit': (d) => {
     const r = S.roles.find((x) => x.id === Number(d.id)) || { name: '', permissions: [] };

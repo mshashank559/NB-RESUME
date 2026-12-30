@@ -75,6 +75,13 @@ function verifyPassword(pw, stored) {
 // ---------- file storage (Supabase Storage, private bucket "uploads") ----------
 const BUCKET = 'uploads';
 
+async function createSignedUpload(originalname) {
+  const filename = crypto.randomBytes(12).toString('hex') + path.extname(originalname || '').slice(0, 10);
+  const { data, error } = await supabase.storage.from(BUCKET).createSignedUploadUrl(filename);
+  if (error) throw error;
+  return { stored: filename, signedUrl: data.signedUrl, token: data.token };
+}
+
 async function uploadFile(buffer, originalname, contentType) {
   const filename = crypto.randomBytes(12).toString('hex') + path.extname(originalname).slice(0, 10);
   const { error } = await supabase.storage.from(BUCKET).upload(filename, buffer, {
@@ -99,4 +106,4 @@ async function deleteFiles(storedNames) {
 
 async function seed() { return seedDemo({ supabase, hashPassword, env: process.env }); }
 
-module.exports = { supabase, init, seed, settings, setSetting, hashPassword, verifyPassword, PERMS, uploadFile, downloadFile, deleteFiles, SUPABASE_URL: process.env.SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY: process.env.SUPABASE_PUBLISHABLE_KEY };
+module.exports = { supabase, init, seed, settings, setSetting, hashPassword, verifyPassword, PERMS, createSignedUpload, uploadFile, downloadFile, deleteFiles, SUPABASE_URL: process.env.SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY: process.env.SUPABASE_PUBLISHABLE_KEY };

@@ -16,6 +16,7 @@ const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 20 * 1024 * 1024, files: 12 },
 });
+const maybeUpload = (mw) => (req, res, next) => (req.is('application/json') ? next() : mw(req, res, next));
 
 // ---------- helpers ----------
 // Unwrap a Supabase PostgREST promise into data (throws on error).
@@ -100,11 +101,20 @@ async function nameOf(id) {
   return (u && u.name) || 'Removed user';
 }
 async function saveFile(f, candId, reqId, kind, label, version, by, docKey = null) {
-  const stored = await db.uploadFile(f.buffer, f.originalname, f.mimetype);
+  const stored = f.stored || await db.uploadFile(f.buffer, f.originalname, f.mimetype);
+  const name = f.originalname || f.name || 'file';
   return q(db.supabase.from('files').insert({
-    candidate_id: candId, request_id: reqId, kind, label, name: f.originalname,
-    stored, size: f.size, version, by, at: Date.now(), doc_key: docKey,
+    candidate_id: candId, request_id: reqId, kind, label, name,
+    stored, size: Number(f.size) || 0, version, by, at: Date.now(), doc_key: docKey,
   }));
+}
+function validUploaded(u) {
+  if (!u || typeof u !== 'object') return null;
+  const stored = String(u.stored || '').trim();
+  const name = String(u.name || '').trim();
+  const size = Number(u.size);
+  if (!/^[a-f0-9]{24}(\.[a-zA-Z0-9._-]{1,9})?$/.test(stored) || !name || !(size > 0 && size <= 20 * 1024 * 1024)) return null;
+  return { stored, name, size };
 }
 const pick = (files, name) => (files || []).find((f) => f.fieldname === name);
 
@@ -487,12 +497,30 @@ app.post('/api/exports/candidates', async (req, res) => {
   }
 });
 
+// ---------- direct storage uploads ----------
+app.post('/api/uploads/sign', wrap(async (req) => {
+  const files = req.body && req.body.files;
+  if (!Array.isArray(files) || !files.length || files.length > 12) fail(400, 'Choose between 1 and 12 files.');
+  const uploads = [];
+  for (const f of files) {
+    const size = Number(f && f.size);
+    if (!(size > 0 && size <= 20 * 1024 * 1024)) fail(400, 'Each file must be under 20 MB.');
+    const signed = await db.createSignedUpload(String((f && f.name) || 'file'));
+    uploads.push({ field: String((f && f.field) || ''), ...signed });
+  }
+  return { uploads };
+}));
+
 // ---------- sales: add candidate ----------
-app.post('/api/candidates', upload.any(), wrap(async (req) => {
+app.post('/api/candidates', maybeUpload(upload.any()), wrap(async (req) => {
   const u = req.user; need(u, 'candidate.create');
-  const S = db.settings(); const b = req.body;
+  const S = db.settings(); const b = req.body || {};
   for (const k of ['name', 'phone', 'technology']) if (!String(b[k] || '').trim()) fail(400, 'Please fill in name, contact number and technology.');
-  const docs = S.documents.map((doc) => ({ ...doc, file: pick(req.files, `doc_${doc.key}`) }));
+  const uploadedMap = b.uploads && typeof b.uploads === 'object' ? b.uploads : null;
+  const docs = S.documents.map((doc) => ({
+    ...doc,
+    file: uploadedMap ? validUploaded(uploadedMap[`doc_${doc.key}`]) : pick(req.files, `doc_${doc.key}`),
+  }));
   const missingDoc = docs.find((doc) => doc.required && !doc.file);
   if (missingDoc) fail(400, `Please attach ${missingDoc.label}.`);
   const now = Date.now();
@@ -569,17 +597,18 @@ app.post('/api/requests/:id/assign', wrap(async (req) => {
   }
   return { ok: true };
 }));
-app.post('/api/requests/:id/done', upload.single('resume'), wrap(async (req) => {
+app.post('/api/requests/:id/done', maybeUpload(upload.single('resume')), wrap(async (req) => {
   const u = req.user; const r = await loadReq(req.params.id);
   if (!canWork(u, r)) fail(403, 'Your role does not allow this.');
   if (r.status !== 'accepted') fail(400, 'The request must be assigned before the final resume can be uploaded.');
-  if (!req.file) fail(400, 'Please upload the final resume.');
+  const file = validUploaded(req.body && req.body.uploaded) || req.file;
+  if (!file) fail(400, 'Please upload the final resume.');
   const now = Date.now();
   const cand = await q(db.supabase.from('candidates').select('*').eq('id', r.candidate_id).single());
   const version = cand.version + 1;
   await q(db.supabase.from('requests').update({ status: 'done', done_at: now }).eq('id', r.id));
   await q(db.supabase.from('candidates').update({ version }).eq('id', cand.id));
-  await saveFile(req.file, cand.id, r.id, 'final', 'Resume v' + version, version, u.id);
+  await saveFile(file, cand.id, r.id, 'final', 'Resume v' + version, version, u.id);
   await log(cand.id, r.id, u.id, 'Done', `Resume v${version} uploaded${cand.mm_id ? ` · sent back to ${await nameOf(cand.mm_id)}` : ''}`);
   return { ok: true };
 }));
@@ -629,7 +658,7 @@ app.post('/api/candidates/:id/assign', wrap(async (req) => {
   } else fail(400, 'Choose a TL or an SR.');
   return { ok: true };
 }));
-app.post('/api/candidates/:id/change', upload.single('resume'), wrap(async (req) => {
+app.post('/api/candidates/:id/change', maybeUpload(upload.single('resume')), wrap(async (req) => {
   const u = req.user;
   const c = await q(db.supabase.from('candidates').select('*').eq('id', req.params.id).maybeSingle());
   if (!c || !c.mm_id) fail(404, 'Profile not found.');
@@ -637,7 +666,8 @@ app.post('/api/candidates/:id/change', upload.single('resume'), wrap(async (req)
   if (!mine) fail(403, 'This profile is not yours.');
   const open = await q(db.supabase.from('requests').select('id').eq('candidate_id', c.id).neq('status', 'done').maybeSingle());
   if (open) fail(400, 'There is already an open request for this profile.');
-  if (!req.file) fail(400, 'Please attach the latest resume.');
+  const file = validUploaded(req.body && req.body.uploaded) || req.file;
+  if (!file) fail(400, 'Please attach the latest resume.');
   const b = req.body; const now = Date.now();
   const name = String(b.name || '').trim();
   const phone = String(b.phone || '').trim();
@@ -650,7 +680,7 @@ app.post('/api/candidates/:id/change', upload.single('resume'), wrap(async (req)
     candidate_id: c.id, type: 'change', raised_by: u.id, created_at: now,
     tech_change: b.tech_change === 'yes' ? 1 : 0, special: b.special || '', status: 'unassigned', mm_id: c.mm_id,
   }).select('id').single());
-  await saveFile(req.file, c.id, r.id, 'input', 'Latest resume', c.version, u.id);
+  await saveFile(file, c.id, r.id, 'input', 'Latest resume', c.version, u.id);
   await log(c.id, r.id, u.id, 'Change requested', b.special ? String(b.special).slice(0, 140) : 'Resume change');
   return { id: r.id };
 }));
