@@ -1,6 +1,10 @@
+import { mountCubesGrid } from './cubes-bg.js';
+
 export function renderLogin(root, api, onSuccess) {
   root.innerHTML = `
   <div class="lg" id="lg">
+    <canvas class="lg-cubes" id="lgcubes" aria-hidden="true"></canvas>
+    <img class="lg-mark" src="/assets/nb-watermark.png" alt="" aria-hidden="true">
     <aside class="lp">
       <img class="lp-logo" src="/assets/wordmark-white.png" alt="NetBounce Placement LLC">
       <form class="lp-form" id="lgform" autocomplete="on" novalidate>
@@ -19,6 +23,8 @@ export function renderLogin(root, api, onSuccess) {
   </div>`;
 
   const lg = root.querySelector('#lg');
+  const cubes = root.querySelector('#lgcubes');
+  if (cubes) mountCubesGrid(cubes, { cellSize: window.innerWidth < 520 ? 84 : window.innerWidth < 900 ? 106 : 136 });
   const pw = root.querySelector('#lgpw');
   root.querySelector('#lgshow').addEventListener('click', (e) => {
     const show = pw.type === 'password';
